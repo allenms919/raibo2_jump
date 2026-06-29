@@ -1,0 +1,116 @@
+seed: 1
+record_video: no
+
+environment:
+  render: False
+  num_envs: 200
+  eval_every_n: 50
+  num_threads: 32
+  simulation_dt: 0.0025
+  control_dt: 0.01
+  max_time: 6.0
+  server_port: 8081
+  terrain_reset_n: 1
+  command:
+    randomize: true       # if false, use fixed_command every episode; no curriculum
+    fixed_h: 0.8          # [used when randomize: false] height command (m)
+    fixed_vx: 0.0         # [used when randomize: false] forward velocity command (m/s)
+    fixed_vy: 0.0         # [used when randomize: false] lateral velocity command (m/s)
+    h_start: 0.80                    # minimum (and initial) height command (m); never goes below this
+    h_max: 1.2                      # maximum height command (m); lim_h never exceeds h_max - h_start
+    xy_start: 0.0                   # initial limit for all four xy directions (m/s)
+    advance_delta_xy: 0.0          # limit increment per curriculum update (m/s)
+    advance_delta_h: 0.05           # limit increment per curriculum update (m)
+    quality_threshold_xy: 0.1       # max allowed |mean_flight_vel - cmd| per axis (m/s)
+    quality_threshold_h: 0.05        # max allowed |peak_height - h_cmd| (m)
+    quality_rate: 0.80              # fraction of eval episodes that must pass (success && quality) to advance a limit
+    success_threshold: 0.90         # minimum eval success rate (jumpDoneReason==1) before any limit advances
+  flags:
+    initial_state_rand: False
+    terrain_shape_rand: False
+    terrain_friction_rand: True
+    observation_rand: True
+    foot_collision_position_rand: False
+    foot_collision_shape_rand: False
+    joint_gain_rand: False
+    joint_friction_rand: True
+    simulation_dt_rand: True
+    action_delay_rand: False
+    simulate_motor_specs: True
+    time_related_commands: False
+    observation_history_input: False # For MLP with selected history
+    base_inertia_rand: False
+    simulate_sudden_slip: True
+    visualize_height_scan: False
+    jump_mode: True
+  curriculum:
+    terrain: [0, 0.01, 0.994]
+    command: [0, 0.2, 0.994]
+    state: [0, 0.2, 0.994]
+    correction: [0, 0.1, 0.993]
+    stand: [0, 0.1, 0.9732]
+    push: [0, 0.1, 0.976]
+    near_zero_start: [0, 0.01, 0.993]
+    noise: [0.0, 1.0, 0.0]
+  reward:
+    # cmd_linear: 0.0 >> 1.5                               # commented out
+    cmd_angular: 1.5 >> 1.5
+    basic_joint_torque: 0.0 >> -2.0            # max over 12 joints; scale=45, alpha=0.2034; raw=0.5@50Nm, 1.0@60Nm; clip=10@~87Nm
+    basic_joint_speed: 0.0 >> -2.0             # max over 12 joints; scale=12.2, alpha=0.0730; raw=0.336@16rad/s, 1.0@20rad/s; clip@~28.5rad/s
+    # basic_foot_slip: 0.0 >> -8e-2                       # commented out
+    # basic_joint_accel: 0.0 >> -5.0e-3                   # commented out
+    # foot_clearance: -60.0                               # locomotion only — commented out
+    basic_smoothness: 0.0 >> -1.0
+    basic_smoothness2: 0.0 >> -0.5
+    # nominal_joint_pos: 0.0 >> -0.7                      # locomotion only — commented out
+    basic_haa_joint_pos: -3.0 >> -3.0            # no dead zone; 2^(|θ|/10°)−1; inward 2×; outward 10°→1, 20°→3 | inward 10°→2, 20°→6
+    basic_hfe_joint_pos: 0.0 >> -3.0
+    basic_kfe_joint_pos: 0.0 >> -3.0
+    basic_self_collision: -5.0 >> -20.0          # raw = number of unique self-contact pairs per step; correction curriculum
+    # base_motion: -20                                    # locomotion only — commented out
+    # ── Jump mode rewards (4-phase: prep / push / flight / land) ──────────────
+    # Phase 0 — Preparation
+    ph0_prep_orientation: 0.0 >> 0.0
+    ph0_prep_foot_contact: 0.0 >> 0.0
+    ph0_prep_crouch_pose: 5.0 >> 3.0                # exp(-5 * ||q-q_crouch||^2 / nJoints); raw=1 at crouch pose (HAA=0, HFE=55deg, KFE=-110deg)
+    # Phase 1 — Push-off
+    ph1_push_vert_vel_aligned: 100.0 >> 5.0        # vz_clipped * exp(-8.20*(1-base_z_world)); clip at 1.5 m/s; correction curriculum
+    ph1_push_orientation: 0.5 >> 2.0              # upright orientation during push
+    # Phase 2 — Flight
+    ph2_flight_orientation: 2.0 >> 2.0
+    ph2_flight_vel: 10.0 >> 10.0                  # exp(-4*||v_world - v_req||^2) * orient_gate; ascending only (vz>=0); vz_req = sqrt(2g*(h_cmd-z)); correction curriculum
+    ph2_flight_nominal_pose: 4.0 >> 4.0          # exp(-5 * ||q-q_nom||^2 / nJoints); active throughout flight (vz>=0 and vz<0)
+    ph2_flight_pose: 0.0 >> 0.0                   # ext_norm × sim_factor; vz<0 only; ext=[0.11,0.54]→[0,1]; sim=exp(-100*var_fz)
+    ph2_flight_area: 0.0 >> 0.0                   # f_area; vz<0 only; exp(-100*max(0,0.27-area)) × exp(-10*max(0,area-0.40)²); sweet-spot [0.27,0.40]m²
+    # Phase 3 — Land
+    ph3_land_orientation: 3.0 >> 3.0
+    ph3_land_foot_contact: 0.5 >> 0.5
+    ph3_land_nominal_pose: 3.0 >> 3.0
+    # ── Episode termination diagnostics (tiny coeff: visible in wandb, negligible training signal) ──
+    done_success: 1e-4
+    done_fall: 1e-4
+    # ── Phase presence indicators (fixed 1e-4; used by debug.py for phase detection) ──
+    ph0_active: 1e-4
+    ph1_active: 1e-4
+    ph2_active: 1e-4
+    ph3_active: 1e-4
+  command_limit:
+    forward: 0.0 >> 2.0
+    backward: 0.0 >> 1.0
+    lateral: 0.0 >> 1.0
+    yaw_rate: 0.0 >> 1.0
+
+retrain:
+  copy_log: True
+  num_curri_update: 842
+  retrain_lr: 5e-4
+
+recurrent_net:
+  actor:
+    recurrent_encoder:
+      hidden_dim: 128
+      num_layers: 1
+    mapper:
+      architecture: [256, 128]
+  critic:
+    architecture: [512, 256, 128]

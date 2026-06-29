@@ -1,0 +1,17 @@
+tester:
+  cmd_normal_limit: 1.0, 1.0, 1.0, 1.0
+  cmd_boost_limit: 2.0, 1.5, 1.5, 2.0
+  sleep_time(ms): 10000
+  test_server_port: 9090
+  curriculum_iteration: 10000
+  network_dir: "/home/suyoung/Workspace/diffusion-loco/rsc/raibo2_sample_policy"
+  flags:
+    enable_recurrent_policy: True
+    initial_state_rand: True
+    terrain_shape_rand: True
+    observation_rand: False
+    terrain_friction_rand: True
+    simulate_motor_specs: True
+  test_logger:
+    enable: False
+    log_path: "/home/suyoung/Workspace/metalearn-hardware/log/testlog_metalearn.csv"

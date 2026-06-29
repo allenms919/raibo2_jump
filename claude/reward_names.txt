@@ -1,0 +1,64 @@
+============================
+REWARDS BY PHASE
+============================
+
+--- ALWAYS (both modes) ---
+=> keep these but change their names as the following.
+joint_torque -> basic_joint_torque
+joint_speed -> basic_joint_speed
+smoothness -> basic_smoothness
+smoothness2 -> basic_smoothness2
+joint_accel -> basic_joint_accel
+
+--- LOCOMOTION MODE ONLY ---
+=> comment out these rewards.
+cmd_linear
+cmd_angular
+air_time
+foot_slip
+foot_clearance
+nominal_joint_pos
+haa_joint_pos
+base_motion
+
+Now change the name of the jump mode rewards as instructed.
+
+--- JUMP MODE: TRANSITION (one-time) ---
+crouch_reward         (Phase 0 -> 1)    -> ph0_crouch_reward
+peak_height_reward    (Phase 2 -> 3)    -> ph2_peak_height_reward
+
+--- JUMP MODE: DIAGNOSTICS (coeff 0) ---
+-> give tiny nonzero coefficient 1e-4 for all three
+done_success
+done_fall
+done_timeout
+
+--- JUMP MODE: PHASE 0 (prep) ---
+prep_roll_stability -> ph0_prep_roll_stability
+prep_pitch_stability    -> ph0_prep_pitch_stability
+prep_left_right_symmetry    -> ph0_prep_lr_symmetry
+prep_time_penalty   -> ph0_time_penalty
+
+--- JUMP MODE: PHASE 1 (push / takeoff) ---
+push_vertical_velocity_reward   -> ph1_push_vertical_vel_reward
+push_roll_stability     -> ph1_push_roll_stability
+push_pitch_stability    -> ph1_push_pitch_stability
+push_left_right_symmetry    -> ph1_push_lr_symmetry
+push_time_penalty   -> ph1_push_time_penalty
+
+--- JUMP MODE: PHASE 2 (flight) ---
+flight_horizontal_drift_penalty     -> ph2_flight_vel_drift_penalty
+flight_roll_stability       -> ph2_flight_roll_stability
+flight_pitch_stability      -> ph2_flight_pitch_stability
+flight_left_right_symmetry  -> ph2_flight_lr_symmetry
+
+--- JUMP MODE: PHASE 3 (landing) ---
+landing_vel_reduction_reward    -> ph3_landing_vel_reduction
+landing_roll_stability      -> ph3_landing_roll_stability
+landing_pitch_stability     -> ph3_landing_pitch_stability
+landing_left_right_symmetry -> ph3_landing_lr_symmetry
+
+
+# Additional changes
+- comment out ph3_landing_vel_reduction
+- change kNominalHeight = 0.54 as referenceHeight = 0.3
