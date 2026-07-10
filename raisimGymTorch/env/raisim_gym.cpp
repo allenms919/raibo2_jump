@@ -65,10 +65,21 @@ PYBIND11_MODULE(RAISIMGYM_TORCH_ENV_NAME, m) {
     .def("advanceCurriculumLimits", &VectorizedEnvironment<ENVIRONMENT>::advanceCurriculumLimits)
     .def("setCurriculumLimits",     &VectorizedEnvironment<ENVIRONMENT>::setCurriculumLimits)
     .def("getJointStats",           &VectorizedEnvironment<ENVIRONMENT>::getJointStats)
+    .def("getPerJointStats",        &VectorizedEnvironment<ENVIRONMENT>::getPerJointStats)
     .def("setFixedCommand",         &VectorizedEnvironment<ENVIRONMENT>::setFixedCommand)
     .def("getJumpDoneReason",          &VectorizedEnvironment<ENVIRONMENT>::getJumpDoneReason)
+    .def("getJumpPhase",               &VectorizedEnvironment<ENVIRONMENT>::getJumpPhase)
     .def("getContactDebugInfo",        &VectorizedEnvironment<ENVIRONMENT>::getContactDebugInfo)
-    .def("getLastTerminalBodyName",    &VectorizedEnvironment<ENVIRONMENT>::getLastTerminalBodyName);
+    .def("getLastTerminalBodyName",    &VectorizedEnvironment<ENVIRONMENT>::getLastTerminalBodyName)
+    .def("getLastJumpPhase",           &VectorizedEnvironment<ENVIRONMENT>::getLastJumpPhase)
+    .def("getLastJointStats",          &VectorizedEnvironment<ENVIRONMENT>::getLastJointStats)
+    .def("getLastPerJointStats",       &VectorizedEnvironment<ENVIRONMENT>::getLastPerJointStats)
+    .def("getLastContactDebugInfo",    &VectorizedEnvironment<ENVIRONMENT>::getLastContactDebugInfo)
+    .def("setAutoReset",               &VectorizedEnvironment<ENVIRONMENT>::setAutoReset)               // [TEST]
+    .def("setDisableSuccessTerminal",  &VectorizedEnvironment<ENVIRONMENT>::setDisableSuccessTerminal)  // [TEST]
+    .def("setDisableAutoJumpCommand",  &VectorizedEnvironment<ENVIRONMENT>::setDisableAutoJumpCommand)  // [TEST]
+    .def("getLiveJumpDoneReason",      &VectorizedEnvironment<ENVIRONMENT>::getLiveJumpDoneReason)      // [TEST]
+    .def("forceJumpPhase",             &VectorizedEnvironment<ENVIRONMENT>::forceJumpPhase);            // [TEST]
 
   py::class_<NormalSampler>(m, "NormalSampler")
     .def(py::init<int>(), py::arg("dim"))

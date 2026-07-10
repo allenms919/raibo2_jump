@@ -100,7 +100,7 @@ The jump FSM is **forward-only** (enforced by `enterPhase()` with `RSFATAL_IF(ne
 
 | Phase | Name | Transition Condition | Active Reward Terms |
 |-------|------|---------------------|---------------------|
-| 0 | Prep | all 4 feet contact ≥ 0.1 s AND phase timer ≥ 0.5 s → Ph1 | `ph0_prep_orientation`, `ph0_prep_foot_contact`, `ph0_prep_nominal_pose`; all `basic_*` |
+| 0 | Stand | all 4 feet contact ≥ 0.1 s AND phase timer ≥ 0.5 s → Ph1 | `ph0_stand_orientation`, `ph0_stand_foot_contact`, `ph0_stand_nominal_pose`; all `basic_*` |
 | 1 | Push | ≤1 foot contact for 0.02 s → Ph2 | `ph1_push_vert_vel_low`, `ph1_push_vert_vel_high`, `ph1_push_orientation`, `ph1_push_pitch_vel`, `ph1_push_roll_vel`; all `basic_*` |
 | 2 | Flight | any foot re-contacts for 0.02 s → Ph3 | `ph2_flight_increment`, `ph2_flight_orientation`, `ph2_flight_ascend`, `ph2_flight_descend`; all `basic_*` |
 | 3 | Land | all 4 feet stable for 1.0 s → success terminal (+5.0) | `ph3_land_orientation`, `ph3_land_foot_contact`, `ph3_land_nominal_pose`; all `basic_*` |
@@ -129,7 +129,7 @@ Phase presence indicators `ph0_active`–`ph3_active` (coeff `1e-4`) record 1.0 
 
 Reward term names follow the pattern: `ph{N}_{phase_name}_{description}` for phase-specific terms, and `basic_{description}` for universal regularizers.
 
-Examples: `ph0_prep_orientation`, `ph1_push_vert_vel_low`, `ph2_flight_increment`, `ph3_land_foot_contact`, `basic_joint_torque`, `basic_smoothness`.
+Examples: `ph0_stand_orientation`, `ph1_push_vert_vel_low`, `ph2_flight_increment`, `ph3_land_foot_contact`, `basic_joint_torque`, `basic_smoothness`.
 
 New reward terms must be added in **two places simultaneously**:
 1. `trainManager.hpp` — `rewards_->record("name", raw_value)` in both the active-phase block and the else-branch (recording 0.f when inactive)

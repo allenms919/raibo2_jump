@@ -21,3 +21,12 @@ profile
 *.a
 outcmaes
 log/*
+
+# cmake-generated build tree (regenerate via CLAUDE.md build command)
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+
+# training logs (tensorboard event files)
+runs/

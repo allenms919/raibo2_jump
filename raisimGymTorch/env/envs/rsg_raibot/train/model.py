@@ -110,6 +110,53 @@ class RecurrentActorNetwork(nn.Module):
         x = self.mapper(torch.cat((x, ob), dim=-1))         # MLP sees GRU output + full obs
         return x.squeeze() if obs.dim() == 2 else x, hidden
 
+    def forward_with_episode_resets(self, obs: Tensor, dones: Tensor) -> Tuple[Tensor, None]:
+        """Step-by-step GRU forward that zeros h for done envs after each step.
+        obs:   [T, B, obs_dim], dones: [T, B, 1] float (1.0 where episode ended)."""
+        T, B, _ = obs.shape
+        phys = obs[..., self.CMD_DIM + self.PHASE_DIM:]  # [T, B, 58]
+        h = None
+        enc_list = []
+        for t in range(T):
+            enc, h = self.history_enc(phys[t:t+1], h)    # [1, B, hidden_dim]
+            enc_list.append(enc)
+            h = h * (1.0 - dones[t].unsqueeze(0))        # zero h for done envs; next step starts fresh
+        x = torch.cat(enc_list, dim=0)                   # [T, B, hidden_dim]
+        return self.mapper(torch.cat((x, obs), dim=-1)), None
+
+
+class MLPActorNetwork(nn.Module):
+    """MLP-only actor for use with observation history stacking (historyInput_=True).
+    Input: obs_dim = num_history_frames * single_obs_dim (e.g. 8*66=528).
+    No hidden state — forward() returns (action, None) to match RecurrentActorNetwork interface."""
+
+    def __init__(self, obs_dim, act_dim, cfg):
+        super(MLPActorNetwork, self).__init__()
+        self.obs_dim = obs_dim
+        self.act_dim = act_dim
+
+        self.net = ppo_module.MLP(shape=cfg['architecture'],
+                                  actionvation_fn=nn.LeakyReLU,
+                                  input_size=obs_dim,
+                                  output_size=act_dim)
+        self.init_weights(self.modules)
+        self.hidden_shape = None
+        self.input_shape  = [obs_dim]
+        self.output_shape = [act_dim]
+
+    @staticmethod
+    def init_weights(modules):
+        for m in modules():
+            if isinstance(m, nn.Linear):
+                nn.init.orthogonal_(m.weight, gain=nn.init.calculate_gain('leaky_relu'))
+
+    def forward(self, obs: torch.Tensor,
+                hidden: Optional[Tensor] = None) -> Tuple[Tensor, None]:
+        if obs.dim() == 3:
+            T, B, D = obs.shape
+            return self.net(obs.reshape(T * B, D)), None
+        return self.net(obs), None
+
 
 class RecurrentValueNetwork(nn.Module):
     def __init__(self, obs_dim, cfg):
@@ -154,14 +201,24 @@ class RecurrentActor(ppo_module.Actor):
     def reset(self):
         self.hidden = self.architecture.hidden_shape
 
+    def reset_hidden_for_dones(self, dones):
+        """Zero out hidden state for environments whose episode just ended."""
+        if self.hidden is not None:
+            done_mask = torch.from_numpy(dones.astype(bool)).to(self.device)  # [N]
+            self.hidden = self.hidden.clone()
+            self.hidden[:, done_mask, :] = 0.0
+
     def sample(self, obs):
         self.action_mean, self.hidden = self.architecture(obs, self.hidden)
         self.action_mean = self.action_mean.cpu().numpy()
         actions, log_prob = self.distribution.sample(self.action_mean)
         return actions, log_prob
 
-    def evaluate(self, obs, actions):
-        self.action_mean, _ = self.architecture(obs)
+    def evaluate(self, obs, actions, dones=None):
+        if obs.dim() == 3 and dones is not None and hasattr(self.architecture, 'forward_with_episode_resets'):
+            self.action_mean, _ = self.architecture.forward_with_episode_resets(obs, dones)
+        else:
+            self.action_mean, _ = self.architecture(obs)
         self.action_mean = self.action_mean.reshape(-1, *self.action_shape)
         return self.distribution.evaluate(self.action_mean, actions)
 
@@ -200,7 +257,8 @@ def evaluate(models, env, cfg, max_step=100, sleep_time=0.):
                 if duration > 0.:
                     time.sleep(duration)
     elif (isinstance(models["actor"], RecurrentPatternNetwork) or
-          isinstance(models["actor"], RecurrentActorNetwork)):
+          isinstance(models["actor"], RecurrentActorNetwork) or
+          isinstance(models["actor"], MLPActorNetwork)):
         ht = models["actor"].hidden_shape
         for _ in range(max_step):
             with torch.no_grad():
@@ -254,15 +312,16 @@ class RecurrentRolloutStorageActorOnly(ppo_storage.RolloutStorage):
         env_batch_size = self.num_envs // num_mini_batches
 
         for batch_id in range(num_mini_batches):
-            yield self.actor_obs_tc[:, batch_id * env_batch_size:(batch_id + 1) * env_batch_size], \
-                self.critic_obs_tc[:, batch_id * env_batch_size:(batch_id + 1) * env_batch_size].reshape(-1, self.critic_obs_tc.size(-1)), \
-                self.actions_tc[:, batch_id * env_batch_size:(batch_id + 1) * env_batch_size].reshape(-1, self.actions_tc.size(-1)), \
-                self.sigma_tc[:, batch_id * env_batch_size:(batch_id + 1) * env_batch_size].reshape(-1, self.sigma_tc.size(-1)), \
-                self.mu_tc[:, batch_id * env_batch_size:(batch_id + 1) * env_batch_size].reshape(-1, self.mu_tc.size(-1)), \
-                self.values_tc[:, batch_id * env_batch_size:(batch_id + 1) * env_batch_size].reshape(-1, 1), \
-                self.advantages_tc[:, batch_id * env_batch_size:(batch_id + 1) * env_batch_size].reshape(-1, 1), \
-                self.returns_tc[:, batch_id * env_batch_size:(batch_id + 1) * env_batch_size].reshape(-1, 1), \
-                self.actions_log_prob_tc[:, batch_id * env_batch_size:(batch_id + 1) * env_batch_size].reshape(-1, 1)
+            sl = slice(batch_id * env_batch_size, (batch_id + 1) * env_batch_size)
+            yield self.actor_obs_tc[:, sl], \
+                self.critic_obs_tc[:, sl].reshape(-1, self.critic_obs_tc.size(-1)), \
+                self.actions_tc[:, sl].reshape(-1, self.actions_tc.size(-1)), \
+                self.sigma_tc[:, sl].reshape(-1, self.sigma_tc.size(-1)), \
+                self.mu_tc[:, sl].reshape(-1, self.mu_tc.size(-1)), \
+                self.values_tc[:, sl].reshape(-1, 1), \
+                self.advantages_tc[:, sl].reshape(-1, 1), \
+                self.returns_tc[:, sl].reshape(-1, 1), \
+                self.actions_log_prob_tc[:, sl].reshape(-1, 1)
 
 
 if __name__ == '__main__':

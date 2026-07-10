@@ -61,7 +61,10 @@ num_threads = cfg['environment']['num_threads']
 if mode == "test":
     iteration_number = weight_path.rsplit('/')[-1].rsplit('_')[-1].rsplit('.')[0]
     _cfg = YAML().load(open('/'.join(weight_path.rsplit('/')[:-1]) + "/cfg.yaml", 'r'))
-    loaded_graph = RecurrentActorNetwork(ob_dim, act_dim, _cfg['recurrent_net']['actor'])
+    if _cfg['environment']['flags'].get('observation_history_input', False):
+        loaded_graph = MLPActorNetwork(ob_dim, act_dim, _cfg['mlp_net']['actor'])
+    else:
+        loaded_graph = RecurrentActorNetwork(ob_dim, act_dim, _cfg['recurrent_net']['actor'])
     loaded_graph.load_state_dict(torch.load(weight_path)['actor_architecture_state_dict'])
     env.load_scaling('/'.join(weight_path.rsplit('/')[:-1]) + "/scale", iteration_number, tester=True)
     if args.output_jit:
@@ -76,7 +79,7 @@ total_steps = n_steps * env.num_envs
 
 avg_rewards = []
 
-actor = RecurrentActor(RecurrentActorNetwork(ob_dim, act_dim, cfg['recurrent_net']['actor']),
+actor = RecurrentActor(MLPActorNetwork(ob_dim, act_dim, cfg['mlp_net']['actor']),
                        ppo_module.MultivariateGaussianDiagonalCovariance(act_dim, env.num_envs, 1.0,
                                                                          NormalSampler(act_dim), cfg['seed']),
                        device)
@@ -98,7 +101,7 @@ ppo = PPO.PPO(actor=actor,
               num_learning_epochs=16,
               gamma=0.996,
               lam=0.95,
-              num_mini_batches=4,
+              num_mini_batches=2,
               entropy_coef=5e-3,
               device=device,
               log_dir=saver.data_dir,
@@ -116,7 +119,7 @@ actor.compile(mode='default')
 critic.compile(mode='default')
 torch.set_float32_matmul_precision('high')
 
-for update in range(5000):
+for update in range(15000):
     start = time.time()
     env.reset(), ppo.reset()
     reward_ll_sum = 0
@@ -169,7 +172,7 @@ for update in range(5000):
         state_dicts = {**actor.state_dict(), **critic.state_dict(),
                        'optimizer_state_dict': ppo.optimizer.state_dict()}
         torch.save(state_dicts, saver.data_dir+"/full_"+str(update)+'.pt')
-        loaded_graph = RecurrentActorNetwork(ob_dim, act_dim, cfg['recurrent_net']['actor'])
+        loaded_graph = MLPActorNetwork(ob_dim, act_dim, cfg['mlp_net']['actor'])
         loaded_graph.load_state_dict(
             torch.load(saver.data_dir + "/full_" + str(update) + '.pt')['actor_architecture_state_dict'])
 

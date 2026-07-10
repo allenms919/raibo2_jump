@@ -182,10 +182,30 @@ class VectorizedEnvironment {
   }
 
   std::pair<double, double> getJointStats() { return environments_[0]->getJointStats(); }
+  std::vector<double> getPerJointStats() { return environments_[0]->getPerJointStats(); }
   void setFixedCommand(double h, double vx, double vy) { environments_[0]->setFixedCommand(h, vx, vy); }
   int getJumpDoneReason() { return environments_[0]->getJumpDoneReason(); }
+  int getJumpPhase() { return environments_[0]->getJumpPhase(); }
   std::string getContactDebugInfo() { return environments_[0]->getContactDebugInfo(); }
   std::string getLastTerminalBodyName() { return environments_[0]->getLastTerminalBodyName(); }
+
+  int getLastJumpPhase() { return environments_[0]->getLastJumpPhase(); }
+  std::pair<double, double> getLastJointStats() { return environments_[0]->getLastJointStats(); }
+  std::vector<double> getLastPerJointStats() { return environments_[0]->getLastPerJointStats(); }
+  std::string getLastContactDebugInfo() { return environments_[0]->getLastContactDebugInfo(); }
+
+  // [TEST] tester.py support.
+  // When false, perAgentStep() leaves a terminated env exactly as it is instead of silently
+  // resetting it inside step() — the caller must call reset() explicitly once ready to continue.
+  void setAutoReset(bool enabled) { autoReset_ = enabled; }
+  void setDisableSuccessTerminal(bool disable) {
+    for (auto *env: environments_) env->setDisableSuccessTerminal(disable);
+  }
+  void setDisableAutoJumpCommand(bool disable) {
+    for (auto *env: environments_) env->setDisableAutoJumpCommand(disable);
+  }
+  int getLiveJumpDoneReason() { return environments_[0]->getLiveJumpDoneReason(); }
+  void forceJumpPhase(int phase) { environments_[0]->forceJumpPhase(phase); }
 
  private:
 
@@ -200,7 +220,7 @@ class VectorizedEnvironment {
     done[agentId] = environments_[agentId]->isTerminalState(terminalReward);
 
     if (done[agentId]) {
-      environments_[agentId]->reset();
+      if (autoReset_) environments_[agentId]->reset();
       reward[agentId] += terminalReward;
     }
   }
@@ -211,6 +231,7 @@ class VectorizedEnvironment {
   int num_envs_ = 1;
   int obDim_ = 0, actionDim_ = 0;
   bool recordVideo_=false, render_=false;
+  bool autoReset_=true;  // [TEST] tester.py sets this false; see setAutoReset()
   std::string resourceDir_;
   Yaml::Node cfg_;
   std::string cfgString_;

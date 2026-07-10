@@ -635,3 +635,209 @@ See `claude/summaries/0624.md` for full code-change detail. This section records
 - Extending flight rewards to descent (06-25-00-49-13) caused earlier shank collision (now during ascent, not just peak) and push local optimum. The full-flight formulation creates conflicting incentives early in training.
 
 **Open issues:** Shank self-collision at or before peak remains unresolved. Push local optimum re-emerged with extended flight rewards. Need a formulation that (1) prevents random limb motion throughout flight without (2) creating early-training local optima.
+
+---
+
+## 2026-06-29 — Self-collision fix; MLP-only architecture (abandoned); per-episode GRU reset
+
+### Run 1 — Self-collision fix (06-29-17-37-33)
+`isSelfCollision()` is broken in this RaiSim build for non-adjacent cross-leg contacts — returns false for LF_SHANK↔RF_THIGH etc. Fix: `contact.getPairObjectIndex() == robot_->getIndexInWorld()`. Self-collision no longer terminates episodes; `basic_self_collision: -5>>-20` provides gradient signal. Debug chain added (`lastTerminalBodyName_` saved at moment of terminal, exposed to Python). Flip terminal changed to reason=4.
+
+Result: land discovery at iter ~700, reached 1.2m at iter ~2250. Shank posture more vertical before push. Landing ~0.12m behind start. Full detail: `claude/prompts/0629_self_collision.md`.
+
+### Run 2–3 — MLP-only architecture (abandoned)
+Switched actor to `MLPActorNetwork` with 8-frame history stacking (528-dim input, frames `{0,2,5,10,20,40,60,80}`). Two runs: (1) HAA at `-3>>-3` → HAA dominated at −18181/step flight, mean reward −13400, no jump. (2) HAA at `0>>-3` near_zero_start → still no jump at iter ~400.
+
+Root cause: random MLP policy produces raw HAA ~1275/step in flight at iter 50. Even at near_zero_start coefficient (~-0.117 at iter 50), flight HAA penalty (-1640 total) is 54× the push reward (+30.6). The coefficient would need to be ~-0.002 to equalize — effectively disabled. GRU finds the jump reliably because recurrent memory enables faster within-episode HAA control learning. **MLP-only abandoned; requires RSI or phase-specific HAA gating to overcome this trap.**
+
+### Run 4 — GRU with per-episode hidden state reset (06-29-21-56-58, completed)
+Reverted to GRU. Implemented per-episode hidden state reset consistently in both collection (`actor.reset_hidden_for_dones(dones)` after each `ppo.step()`) and PPO update (`forward_with_episode_resets()` step-by-step loop). Also changed `ph1_push_vert_vel_aligned` orientation gate k: 8.20 → 13.0; confirmed to suppress flip motion earlier in training. 5× slowdown (2s→10s/iter) from 600-step Python loop in update pass.
+
+**Results:** iter ~750 land phase first reached (trot behavior); iter ~1950 stable landing learned; iter ~2350 reaches 1.2 m; iter ~3450 reliably tracks 1.2 m. **Regression at iter ~3500+**: policy reduces jump height to avoid `basic_self_collision` penalty (push phase requires ~90 Nm torques → up to −20 penalty/step; policy learns to jump lower instead).
+
+### Open issues (as of 06-29)
+- Late-training push regression: `basic_self_collision: -5>>-20` end coefficient too large; ~90 Nm push torques generate up to −20/step, causing policy to prefer low jumps after iter ~3500
+- Trot behavior during land-phase learning (policy bounces repeatedly rather than stopping)
+- Suspension landing not yet shaped
+- Stand / crouch / jump command conditioning not yet implemented (Stage 2)
+- Slight yaw rotation at high jump heights
+- Random external force interruptions for landing robustness not yet implemented
+- RSI not yet implemented
+
+---
+
+## 2026-06-30 — HAA curriculum, vert_vel_aligned k=17.2, land position reward (4 runs)
+
+See `claude/summaries/0630.md` for full detail.
+
+**Changes made this session:**
+- `basic_haa_joint_pos` curriculum: `near_zero_start` → `correction` (reaches 99% by ~iter 200 instead of ~iter 400)
+- `ph1_push_vert_vel_aligned` k: −13.0 → −17.2 (tighter orientation gate suppresses flip/tumble earlier)
+- Added `ph3_land_position: 3.0 >> 3.0`: `exp(−69.3 × d²)` where d = horizontal drift from XY at Ph3 entry; raw=1.0 at d=0, 0.5 at d=0.1 m
+- Disabled `ph3_land_orientation` and `ph3_land_foot_contact` (both 0>>0)
+- Removed `ph2_flight_pose` and `ph2_flight_area` (were 0>>0; dead code cleanup)
+- GRU hidden state: confirmed per-iteration reset is sufficient; reverted from per-episode (5× slowdown, no quality gain)
+
+**Run results:**
+- **06-30-16-37-15**: HAA correction + k=17.2 → **iter 150 land discovery (fastest ever)**; trot at iter 450+
+- **06-30-17-03-32**: Ph3 foot_contact tripled (0.5→1.5) → iter 300 land; trot persists (foot reward alone insufficient)
+- **06-30-17-33-42**: Added `ph3_land_position` → iter 200 land; **trot eliminated, no drift** — position anchor is the correct fix
+- **06-30-17-51-04**: Disabled Ph3 orientation + foot_contact → **1.2 m clean jump, no HAA flare, no shank intersection**
+
+**Open issues:**
+- Self_collision regression at high iterations not yet retested with new land formulation
+- Suspension landing not yet shaped
+- Command conditioning (Stage 2), yaw, external force robustness, RSI all pending
+
+---
+
+## 2026-07-03 — RSI Push-phase crouch mixing; ph2_flight_increment; flight/land pose → quadratic penalty
+
+See `claude/summaries/0703_0705.md` for full detail. Session continues the V2 (MLP/RSI) architecture work from 0702.
+
+**Changes made this session:**
+- `gc_crouch_` renamed → `gc_push_`; pose redefined with flared HAA (LF/LH +10°, RF/RH −10°, HFE 55°, KFE −110°)
+- RSI Push-phase-start episodes now mix poses: 70% standing (`gc_init_`), 30% `gc_push_` — testing whether crouch-start exposure teaches spontaneous crouching in the 70% standing-start episodes
+- Added `ph2_flight_increment`: per-step height gain reward, ascent-only (clamped, after an initial symmetric version produced negative mean reward from penalizing descent), active only while `gc_[2] < 2.5` m fixed target
+- `ph2_flight_nominal_pose` / `ph3_land_nominal_pose`: exponential reward → quadratic penalty (`||q−q_target||²/nJoints`, coefficients flipped negative); scale is no longer bounded like the exponential form, coefficients not yet retuned
+- Several hand-tuning passes on `ph1_push_vert_vel_aligned`, `ph2_flight_vel` (re-enabled/disabled), `ph3_land_orientation` (re-enabled), `basic_haa_joint_pos` (outward weight 1.0→0.5, curriculum correction→near_zero_start)
+
+**Run results (07-04-02-44-19 through 07-05-04-01-10):**
+- HAA outward weight 0.5 + near_zero_start → HAA pinned near zero, jump <0.8m, no crouch
+- Raising `ph1_push_vert_vel_aligned` alone (100>>50) did not raise jump height (max 0.9m) — bottleneck is elsewhere
+- Re-enabling `ph2_flight_vel` with an intentionally excessive `fixed_h=2.5` target still only produced 0.9m — flight-phase reward sparsity is not the limiting factor either
+- RSI crouch-mixing run: 1m jump, but no spontaneous crouch in standing-start episodes, and flight/land pose still equals nominal — likely because the policy has never needed to crouch to reach its current (low) height, not necessarily a failure of the RSI transfer idea itself
+- With `ph2_flight_vel` disabled, the push vertical-velocity incentive was smaller than the joint-torque cost of producing it, so the policy simply stopped pushing hard and collected orientation/pose reward passively during flight instead
+
+**Open issues:** push-phase torque penalty vs. push incentive balance unresolved (policy will drop push effort if it isn't worth the torque penalty); flight/land nominal-pose reward not yet meaningfully exercised (robot hasn't left nominal pose); RSI crouch-mixing hypothesis untested at a height where crouching would actually help; `ph2_flight_increment` and the two quadratic pose penalties all carry placeholder coefficients needing calibration against each other and against the push/torque terms.
+
+---
+
+## 2026-07-05 — Unified `basic_pose` term replaces per-phase nominal-pose rewards
+
+See `claude/summaries/0703_0705.md` for full detail.
+
+**Changes made this session:**
+- `basic_haa_joint_pos` / `basic_hfe_joint_pos` / `basic_kfe_joint_pos` disabled (`0.0 >> 0.0`)
+- `ph0_prep_crouch_pose`, `ph2_flight_nominal_pose`, `ph3_land_nominal_pose` retired (commented out in both cfg and code)
+- New unified `basic_pose` reward: one quadratic penalty active every step, computed against a phase-specific target (Stand→`gc_init_`, Push→`gc_push_`, Flight→`gc_flight_`, Land→`gc_land_`); `correction` curriculum; `cfg.yaml: 0.0 >> -40.0`
+- Design iteration: first tried RMS (`sqrt(squaredNorm/nJoints)`, coeff `-8.0`) to fix the old terms' too-weak small-deviation penalty, then reverted to plain quadratic (coeff scaled to `-40.0` instead) after realizing RMS blunts the fast growth needed to punish extreme deviations — the role the retired HAA/HFE/KFE terms used to serve
+- Clarified (no code change): in `debug.py`, the pose Unity shows right after an episode ends is the RSI start pose of the *upcoming* episode, not the terminal pose of the one that just finished — `env.reset()` only fires after the user confirms continuing, and RaisimUnity mirrors world state continuously rather than on explicit render calls
+
+**Run `07-05-15-54-46`** (analysis based on `full_2100.pt`; behavior collapses to no-crouch or crouch-then-early-termination after this point): RSI push-phase mixing (70% stand / 30% crouch) is **confirmed effective** — it does induce spontaneous stand→crouch→push behavior in standing-start episodes, resolving the open question from `07-05-03-09-40`. But the induced motion is extremely abrupt: `τ_max` pins at the 90.9 Nm hard limit for the first ~11 steps of Push. The per-step reward trace shows why it doesn't survive training: strongly negative during the torque-saturated drop into crouch (`basic_pose`+torque penalty), briefly positive during the push itself, then strongly negative again as joint speed peaks near 30 rad/s right as the feet leave the ground — net penalty-dominated end to end, so there's no gradient pressure to smooth the motion, only to abandon it (which happens by iter ~4000). Three behavior patterns observed: (1) stand→no-crouch→push→0.9 m, (2) RSI-crouch-init→push→0.9 m, (3) stand→self-initiated-crouch (~7° HAA flare)→push→1.3 m — only pattern 3 reaches height; counter to expectation, the RSI-provided crouch start (2) never converts into a higher jump despite available HAA leverage. Pattern-3 (1.3 m) episodes never succeed at landing (always crash) — plausibly because that behavior was never reward-rich enough to survive in training long enough to also learn landing from that height.
+
+**Open issues:** `basic_pose`'s coefficient isn't simply "too strong" in the abstract — the specific emergent crouch-and-push motion nets negative because of two saturating penalty spikes (torque-limited drop-in, joint-speed spike at liftoff) around a brief positive push window, so the transition itself likely needs reward shaping (not just a lower coefficient) to survive training. RSI crouch-init still doesn't yield a higher jump despite available HAA leverage; landing from ~1.3 m has never been learned.
+
+---
+
+## 2026-07-06 — debug.py fixes, RSI redesign (gc_takeoff_), pose-penalty restructure, vert_vel squared, prep→stand rename
+
+See `claude/summaries/0706.md` for full detail.
+
+**Changes made this session (see `claude/summaries/0706.md` §1–10 for full detail):**
+- Fixed two `debug.py` bugs: (1) timeout auto-reset missed by one step due to floating-point drift against a strict `>=` check; (2) terminal-step phase/joint-stats/contact-info misattribution from `VectorizedEnvironment`'s auto-reset firing inside `env.step()` before Python reads it — fixed via a `last*` snapshot pattern (`lastJumpPhase_`, `lastMaxTorque_/Speed_`, etc.) mirroring the existing `lastJumpDoneReason_`. Also removed `debug.py`'s redundant second `env.reset()`.
+- `basic_pose` retired, replaced by `basic_haa_pos`/`basic_hfe_pos`/`basic_kfe_pos` (mean over 4 legs, `0.0>>-3.5` each; HFE/KFE use a dead-zone instead of a fixed target during Push); later given a **10x weight specifically in Stand** to stop the policy pre-loading a crouch in anticipation of the jump command.
+- New RSI pose `gc_takeoff_` for Flight-start episodes (HAA 7° flare, HFE 15°, KFE −30°); takeoff velocity settled at `U(2,4)` m/s. Land-start now uses `gc_flight_` with **zero velocity** (final choice, after trying `U(-5,-2)`/`U(-3,-1)`) so it isolates land→stand recovery from impact absorption, which is instead learned via Flight-start episodes falling under real gravity. `jump_command` delay settled at `[0.3, 2.0]`s. `rsi.phase_ratio` settled at `[0.20,0.50,0.20,0.1]`. Push-phase RSI stand/crouch mix `0.7/0.3 → 0.6/0.4`.
+- Added **no-jump episodes**: `noJumpEpisode_` sampled once per episode (`jump_command.no_jump_prob`, currently `0.0` pending re-verification) whenever RSI starts in Stand or Land — when true, `jumpCommandDelay_` is pushed past `max_time_` so Stand→Push structurally can't fire; excluded from `CommandCurriculum` bookkeeping.
+- `gc_push_`/`gc_flight_`/`gc_land_` HAA flare `10°→7°`; `gc_flight_`/`gc_land_` front-leg HFE `20°→25°`.
+- `ph1_push_vert_vel_aligned` squared (`vz_clipped² * exp(...)`); end coefficient walked `8.0→4.0→3.0→4.0` across runs as jump height grew.
+- All `ph0_prep_*` renamed to `ph0_stand_*`; orientation unified into `basic_orientation` (four per-phase terms commented out, not deleted). Deleted outright: `nominal_joint_pos`/`haa_joint_pos` locomotion-era comments, dead `haaJointNominalScore_`/`nominalJointPosWeight_`, `basic_pose`, `ph0_prep_crouch_pose`, `ph2_flight_nominal_pose`/`ph3_land_nominal_pose`. Also commented out (not deleted): `basic_smoothness2`, `basic_self_collision`, `ph2_flight_vel`.
+- User hand-tuned `cfg.yaml` directly at several points: `basic_orientation → 3.0>>3.0`, `ph0_stand_foot_contact`/`ph3_land_foot_contact` turned on, `jump_command.delay_max → 2.0`.
+
+**Run results (chronological, read from Notion):**
+- `07-06-16-58-19`: stand→crouch→push emerges but flips sideways and terminates; `vert_vel_aligned` still rewards the flip, so it persists. Reliable pattern is only stand/crouch→0.8m.
+- `07-06-17-54-20`: genuine 1.2–1.3m stand→crouch→jump episodes exist at iter.1000 but pay ~5–7 net-negative push steps from torque saturation; by iter.8200 the policy converges onto a cheap ~0.65–0.75m jump that's reward-positive every step, landing safely from extreme heights only when RSI-injected into Flight, never when self-initiated.
+- `07-06-22-31-20`: iter.1100 — first genuine **self-initiated** stand→crouch→**1.5m** jump (motion not clean, landing not found yet); by iter.2100 the jump grows excessive to ~2m with a distorted, HAA-flared-inward crouch.
+- `07-06-23-23-19`: jump-from-crouch side-flips; run failed. Not yet confirmed whether this is stochastic bad luck or caused by that run's specific config (narrower takeoff velocity, lower `vert_vel_aligned`, Land-start/no_jump re-enablement).
+- `07-07-03-17-23` — **best run to date** (tracked to iter.14900): iter.1000–8000 stuck in a push-phase local optimum (no jump, or only a flipping 1.5m jump from crouch-pose init); jump exploration resumes at iter.9000 (~1m); grows to 1.3m at iter.10000 and 1.8m at iter.12000 (both from Stand/Push-with-standing-pose init); final policy at iter.14900 converges to a self-initiated stand→crouch→**1.7m** jump. Five open problems noted at the time (1 and 5 downgraded since — see follow-up below): (1) after a successful Land-start→Stand→Push cycle, the robot doesn't switch fully to nominal standing pose during Stand, staying in a pose close to nominal but with HAA slightly flared (similar to the Land pose); (2) at 1.7m, joint torque *and* speed both hit hard limits on nearly every joint — a hardware-safety concern; (3) crouch depth reaches only ~2cm body height, unrealistically low for real hardware; (4) front/hind leg asymmetry — hind-leg HFE joints show consistently less torque activation than front-leg HFE; (5) the ~8000-iteration push-phase local optimum at the start of training wasted a large fraction of the run before jump exploration resumed.
+
+**Open issues:** rein in torque/speed saturation and the ~2cm crouch depth at 1.7m (likely needs a body-height floor or crouch-depth constraint, plus rebalancing `vert_vel_aligned` now that it can exceed what the hardware can safely execute); address the front/hind HFE torque asymmetry (4); re-run `07-06-23-23-19`'s settings to determine if the side-flip was stochastic. (Problem 5 is resolved by iter.14900; problem 1 still exists in the final policy but is deprioritized as a non-issue — see follow-up below.)
+
+**Follow-up (2026-07-07) — `tester.py` + `debug.py` diagnostics on `full_14900.pt`:** built `tester.py`, a free-running policy-playback tool (keyboard-forced phase transitions, success terminal and the randomly-timed jump command both disabled so a human decides when Push fires, phase-colored torque/speed/time plots logged to TensorBoard) and used it alongside `debug.py`'s per-joint torque-speed grid to inspect the final iter.14900 checkpoint directly:
+- **Problem 5's push-phase local optimum does not describe `full_14900.pt`:** the converged policy jumps correctly and reliably every time Push is triggered (via tester.py's manual phase override, independent of the trained jump-command timing) — it does not stand still or refuse to push against a jump command. The local optimum in problem (5) was strictly an iter.1000–8000 phenomenon of this run's training history; by iter.14900 the policy has fully moved past it.
+- **Problem 1 still present in `full_14900.pt`, but downgraded to a non-issue:** the Stand-phase pose after landing still doesn't fully return to nominal — it settles into a pose close to nominal stand but with HAA slightly flared, similar to the Land pose. tester.py testing (many repeated Push triggers from this state) confirms the robot jumps well regardless, so this residual pose deviation doesn't need fixing right now. Worth revisiting later by adjusting `gc_push_`/`gc_land_`'s pose definitions, but not currently a priority.
+- **Problem 4 confirmed and localized to HFE:** the per-joint grid shows HAA and KFE saturating at the 90 Nm limit symmetrically across all four legs during Push, but only the front legs' HFE pin at the limit — hind-leg HFE tops out around 60–70 Nm and never saturates. The asymmetry is specifically a front/hind HFE effort split, not a general front/hind difference.
+- **Land is a second torque-saturation source, not just Push:** the torque-vs-speed and torque-vs-time traces show Land-phase torque climbing toward the 90 Nm limit almost as often as Push — landing-impact absorption is nearly as demanding as push-off, which Problem 2's original push-centric framing didn't capture.
+- **Flight-phase speed spikes are a landing-contact artifact, not free-air flailing:** the speed-vs-time trace shows Flight repeatedly spiking to 32–38 rad/s (over the 28.5 rad/s limit) with low accompanying torque. This is **not** limb-flailing in the air — the feet are already touching the ground for the last step or two before the phase officially switches to Land, because `updateJumpPhase()`'s Flight→Land transition requires 0.02s (2 control steps) of persistent foot contact before firing. Those last couple of real-landing-impact steps still carry the Flight label, so the velocity spike belongs to landing dynamics, not flight.
+
+---
+
+## 2026-07-07 — tester.py tool, new termination conditions, Push RSI crouch-depth curriculum, vert_vel_aligned reward scaling
+
+See `claude/summaries/0707.md` for full detail, including two abandoned attempts (an external-force crouch perturbation, and a binary height gate on the push reward) not elaborated here since neither is still in the code.
+
+**Lasting changes this session:**
+- Built `tester.py`: free-running policy-playback tool with keyboard phase overrides, success/jump-command terminals disabled, no auto-reset on fall/timeout, and per-episode phase-colored torque/speed TensorBoard plots. New C++ support: `setDisableSuccessTerminal`, `setDisableAutoJumpCommand`, `forceJumpPhase`, `getLiveJumpDoneReason`, `VectorizedEnvironment::setAutoReset`.
+- Removed dead commented-out reward terms (`basic_joint_accel`, `basic_smoothness2`, `basic_self_collision`, four per-phase `*_orientation` terms) and their now-unused `preJointVel_` member; `ph2_flight_vel` deliberately left commented out.
+- Removed the Push-phase-only dead zone from `basic_hfe_pos`/`basic_kfe_pos` — all four phases now use the same phase-target quadratic deviation.
+- Added two new terminal conditions in `isTerminalState()`, both at the existing flat terminal penalty: crouch-too-low floor (0.2m, any phase, `reason=5`) and Push-phase timeout (1.5s, `reason=6`, a backstop against the stand-still-in-Push local optimum — confirmed not a complete fix by itself).
+- Push RSI now samples a continuous crouch depth (HFE 50% full crouch / 50% uniform between nominal and crouch, KFE always `-2×HFE`, HAA interpolated) instead of the old binary 60/40 stand/crouch pick — settled at 50/50 after a 30/30/40 split was found to let episodes converge back to small, safe jumps by iter.2000.
+- Flight RSI takeoff velocity lower bound widened from 2 to 1 m/s, for gentler landing exposure.
+- `ph1_push_vert_vel_aligned`'s velocity clip lowered from 5 to 4 m/s, and it now scales continuously (1.0 at ≤0.3m running-minimum body height this Push visit, 0.5 at nominal ~0.54m, linear between) rather than via a hard gate — the final design after the external-force and binary-gate attempts both failed empirically.
+
+**Status:** a training run combining all of the above started at the end of the session; results pending, to be recorded in a follow-up entry.
+
+**Follow-up (`07-07-23-26-35`, full run) — 1.3m jump, push-avoidance local optimum resolved:** iter.9000 showed a new push-avoidance pattern (stand-init episodes briefly lift feet then touch down immediately, skipping push to reach Land fast); by iter.10000 the policy learns to intentionally deepen the crouch from both stand- and crouch-RSI starts, and the avoidance pattern is gone. Final policy (iter.14900): 1.3m jump, HAA <50Nm, HFE/KFE mostly <70Nm, hind-leg HFE <60Nm (front/hind HFE torque asymmetry from `07-07-03-17-23` persists at these lower torque levels). New symptom: front feet tuck slightly inward at this height, opposite the flared-outward `gc_push_`/`gc_flight_` RSI design — not previously seen at this severity, needs follow-up.
+
+---
+
+## 2026-07-08/09 — Down-up strategy decision; vert_vel/flight-reward reversion cycle; roll_pitch penalty
+
+See `claude/summaries/0708.md` for full detail.
+
+**Strategic context (important, easy to lose):** a max-height jump policy is easy; a height-*commanded* policy is hard but mandatory (real hardware can't survive an always-maximal jump). Three paths considered: (1) retrain a max-jump policy into a command-follower afterward — not guaranteed, risks ruining the max-jump policy; (2) up-down — build max jump first, then reduce commanded height via curriculum in the same training (the intent through 07-07); (3) down-up — start at a low commanded height, learn to land reliably, then increase height via curriculum. Down-up was avoided originally on the belief it would just make a small-jump policy push harder without changing technique (an inefficient big jump). That belief reversed after re-examining `07-07-03-17-23`: that run was *intended* as up-down but its actual trajectory was an emergent down-up (extreme crouch jumps early → collapsed to mini-jumps → slowly regrew to a genuine 1.5–1.8m self-initiated jump) — since down-up produced a real jump there, not a scaled-up inefficient one, the team switched deliberately to a down-up design starting 07-08.
+
+**What changed (by topic, not chronological — see 0708.md for the full run-by-run trail):**
+- `ph1_push_vert_vel_aligned`: toggled repeatedly between the squared+crouch-height-scaled form and the older plain-linear form, with clip values from 1.5 to 3.4, searching for a combination that discovers a jump under the new down-up framing. Mostly negative results (no jump / converges to no jump / flips) — unresolved by session end. Two partial positive signals: a reliable but sub-threshold mini-jump (`07-08-23-58-49`, flagged as worth revisiting for a deliberate small→big design), and a clean-orientation crouch jump at iter.550 that collapsed back to non-jumping by iter.1200 (`07-09-03-30-58`).
+- `ph2_flight_increment` retired, `ph2_flight_vel` restored: `flight_increment` pays out highest at the very start of Flight regardless of orientation, so it doesn't penalize twirling/flipping ascents and can't act as a max-height regulator; `flight_vel` (orientation-gated ballistic velocity tracking) doesn't have either problem.
+- New `basic_roll_pitch` penalty added — linear (not quadratic) on `|roll_rate|+|pitch_rate|` — specifically to suppress flipping directly; judged effective where tested, though not yet part of a run that held a stable jump.
+- Penalty curriculum wiring flip-flopped between `correction` and `near_zero_start` for the basic penalty terms (joint torque/speed/smoothness, then haa/hfe/kfe pos too); settled on `near_zero_start` for all of them by session end.
+- RSI/CommandCurriculum: height/vx/vy quality recording now gated to Stand-start episodes only (Push/Flight/Land-start RSI no longer inflates the buffers); Push-phase crouch RSI ratio raised 50/50 → 70/30 toward full-crouch; Flight-start takeoff velocity moved from a fixed range, to a deterministic ballistic formula tied to the commanded height, to a uniform range up to that ballistic value; `h_start`/`quality_threshold_h` settled at 1.0/0.1; haa/hfe/kfe pos penalties gained a 5x weight in Flight (on top of the existing 10x in Stand).
+
+**Status:** run `07-09-04-55-55` (combining all of the above) is ongoing; results pending. `basic_joint_torque`/`basic_joint_speed`'s underlying penalty functions are explicitly deferred as a mentor-consult item, not attempted this session.
+
+---
+
+## 2026-07-09/10 — Push-oscillation exploit closed; 1.8m jump achieved; torque-reduction loop (in progress)
+
+See `claude/summaries/0709.md` for full detail.
+
+**Push-oscillation pattern diagnosed and closed:** through most of 07-09, the policy kept learning to crouch-and-briefly-push but never converting that into a stable jump — diagnosed as Land's high sustained per-step reward (>4/step for ~100 steps) making a quick, shallow non-jump more attractive than risking a real push. Two changes together broke it in run **`07-09-21-42-06`**: `kPushPhaseTimeout_` tightened `1.5s→1.25s` (closes the oscillate-in-Push-forever loophole) plus reverting `ph1_push_vert_vel_aligned` to its squared form (`8.0>>4.0`). Result: landing learned by iter.2750, **1.8m jump reached by iter.6150 and held through iter.14950** — the first time this crouch→collapse cycle (documented since 04-07) resolved without regressing. This is now the reference/best checkpoint.
+
+**Torque-reduction loop (mentor-requested, in progress):** with a working max-height policy in hand, focus moved to reducing joint-torque usage. `basic_joint_torque`'s curve was retuned (`raw=1.0@60Nm→10.0@80Nm`, clip `10→15`) but at coefficient `-0.5` this didn't stop the policy pinning at the 90.9Nm hard limit (`07-10-04-41-21`). Raising the coefficient to `-1.0` (alongside lowering `ph1_push_vert_vel_aligned`'s clip to 2.0 m/s and `h_start` to 0.8) worked initially — torque usage visibly dropped while still landing a 0.8m jump — but once `lim_h` advanced past ~1.05m the policy abandoned height-tracking entirely and `lim_h` stopped advancing (`07-10-05-51-46`): `-1.0` was too strong for the higher-height regime. Coefficient corrected to `-0.8` in `07-10-07-32-51`: **best torque result so far** — `lim_h` advanced to `2.5` by iter.2150 then plateaued for the rest of training, and at the resulting ~1m jump, torque/speed stayed in the safe zone throughout (max torque <70Nm, vs. the repeated 90.9Nm pinning at `-0.5`). Open question: whether `-0.8`'s `lim_h` plateau at `2.5` is the same "penalty too strong past some height" ceiling seen at `-1.0` (just further out), or a different bottleneck — and whether a policy exists that reaches both the 1.8m reference height and this <70Nm torque profile, or whether these currently trade off directly. See `claude/summaries/0709.md` §4-5 for full detail.
+
+**Incidental additions (not part of the torque loop):** a world-fixed tick-marked height ruler (`visualize_height_ruler` cfg flag, `Environment.hpp`) and a `tester.py --height` command override, both added for visually reviewing checkpoints on a mentor's request.
+
+---
+
+## 2026-07-10 — Mentor feedback (meeting held 07-10, reviewing checkpoint `07-09-21-42-06`)
+
+Feedback from the mentor meeting, evaluated against the `07-09-21-42-06` checkpoint (the 1.8m self-initiated jump). Since training has continued since that checkpoint was reviewed, some points may not perfectly match the current code state — cross-check against the live code before acting on any item below.
+
+- **Overall approach validated:** switching the actor to MLP (history-stacked obs), the height-command + CommandCurriculum design, and using RSI to aid early motion discovery are all considered sound / standard practice.
+- **Jump phase should not be in the actor observation.** Real hardware has no ground-truth phase signal, so the actor shouldn't rely on one — recommendation is to move it to critic-only (privileged) observation. This also means the state estimator (for inferring phase from proprioception) becomes unnecessary.
+- **Phase encoding should be continuous, not binary bits.** Current 2-bit Gray code phase encoding (see `raibotController.hpp` `stateRaw_[0:2]`) should be replaced with a continuous representation (e.g. cos/sin-based) so phase transitions don't cause reward/gradient discontinuities — smoother transitions should make learning more stable.
+- **Consider shortening the history input.** Once jump phase is out of the actor observation (previous point), the actor likely doesn't need as long a history window as it currently has — worth trying a much shorter, contiguous lookback instead of the current sparse 7-frame `historySelected_ = {0,1,2,4,8,16,30}` (`raibotController.hpp`).
+- **RSI should be phased out once the jump motion is established.** Useful for initial motion discovery, but later in training, Push/Flight/Land-phase RSI starts contribute little — should fix RSI to Stand-only initialization once the jump is reliably found.
+- **Consider adjusting the nominal pose that actions are sampled around.** Actions currently center on the standing nominal pose (`actionMean_ = gc_init_.tail(12)` in `raibotController.hpp`); shifting this (e.g. HAA biased 7° outward) might speed up discovery of the desired motion. Mentor clarified this should be a single fixed adjustment, not phase-dependent nominal poses.
+- **Add a reward encouraging balanced torque usage across HAA/HFE/KFE joint types.** E.g. KL divergence between the three joint-type torque distributions, or narrowing the gap between their means; alternatively a simpler reward that just encourages more HAA usage. Not guaranteed to produce the optimal motion, but worth trying to address the torque imbalance (front/hind HFE asymmetry has already been identified as an open issue — see 07-06/07-07 entries above).
+- **Inspect `obs_mean`/`obs_var` values.** Check the actual distribution of values entering the observation space — e.g. a dimension with mean near 0 but variance over 10 needs an explanation. Verify observations are populated correctly and that each input is actually necessary.
+- **Previous action must remain in the history input** for motion smoothness — confirms the existing `prevaction(12)` block in `stateRaw_` should stay.
+- **wandb mean/std plots are the sanity check for "is this working."** A healthy run should show action mean growing from small to large and std shrinking from large to small over training; this shape is the evidence needed to argue the methodology is working.
+
+**Follow-up (2026-07-10) — `obs_mean`/`obs_var` inspection (per the mentor's item above), no code changes:**
+
+Checked `obs_mean`/`obs_var` from the `07-09-21-42-06` checkpoint's `scale/` directory against the actor obs layout (312-dim: 4 cmd + 7 history frames × 44-dim state).
+
+- **KFE joint velocity: mean ≈ 0.02, std > 13 rad/s — judged not a problem.** HAA and HFE are much more moderate (HFE std ≈ 4). Reasoning: `basic_joint_speed`'s own calibration (`raw=1.0` at 20 rad/s, clip ~28.5 rad/s) already assumes KFE regularly operates in this range; push-off drives KFE through ~1.4 rad (crouch → extension) in well under a second, and landing absorption adds a second, separate source of large excursions (previously documented reaching 32–38 rad/s, see 07-06 entry above); `rsi.phase_ratio` seeds 70% of episodes directly into Push/Flight/Land, so these aren't a thin outlier tail — they're a large fraction of the sampled distribution. Mean ≈ 0 is consistent with KFE flexion (crouch) and extension (push/land-recovery) being roughly symmetric contributions. HAA/HFE's much smaller std supports this being a KFE-specific, physically-explained effect rather than a general obs-space bug.
+- **`vx`/`vy`/`yaw` command dims (`obs[1:4]`) are effectively stale/dead: std ≈ 0.** Current `cfg.yaml` has `command.vx_override: true`, which pins `vx_cmd`/`vy_cmd` to `fixed_vx`/`fixed_vy` (both 0.0) every episode regardless of curriculum state, and yaw is never driven at all in jump mode. **Decision: leave them in the obs space as-is.** They only cost 3 of 312 dimensions, unlikely to measurably affect current performance, and removing them now would mean re-adding (and re-validating) them later if/when directional or long-distance jump commands are introduced — leaving them in place keeps that door open at near-zero cost today.
+
+**Next steps (planned, session close-out 2026-07-10) — in order:**
+
+1. **Bias `actionMean_`'s HAA entries 7° outward**, instead of the current pure-nominal-standing pose. `actionMean_ = gc_init_.tail(nJoints_)` at `raibotController.hpp:71` currently has HAA=0 for all four legs; change it to the same flare pattern already used for `gc_push_`/`gc_flight_`/`gc_land_`/`gc_takeoff_` in `trainManager.hpp`'s `create()` (LF/LH +7°, RF/RH −7°). Single fixed adjustment applied to the one `actionMean_`, not phase-dependent — per the mentor's clarification (see feedback above).
+2. **Replace the binary jump-phase encoding with a continuous signal, and move it out of the actor's observation into critic-only (privileged) observation.** Currently `stateRaw_[0:2]` (`raibotController.hpp`) is a 2-bit Gray code fed into the actor's stacked history; per mentor feedback this should (a) become continuous (e.g. cos/sin-based, so phase transitions don't create input discontinuities) and (b) only be visible to the critic, not the actor — real hardware has no ground-truth phase signal. Implementation touches: `raibotController.hpp` (`stateRaw_`/`PHASE_DIM`/`STATE_DIM`, removing phase from the actor-visible block), `trainManager.hpp` (`asymObsDim_`/`updateAsymObservation()`, adding the continuous phase signal to the critic-only tail), and `model.py`/`cfg.yaml` net input dims. Also removes the need for a state estimator, per mentor's note.
+3. **After (2), try shortening the history input** from the current sparse 7-frame `historySelected_ = {0,1,2,4,8,16,30}` (`raibotController.hpp:81`) down to ~3–4 contiguous frames (e.g. `{0,1,2,3}` or `{0,1,2,3,4}`). Rationale: much of the need for a long/sparse history window was to let the actor implicitly infer phase-relative timing; once phase is no longer in the actor obs at all (item 2), a much shorter window may suffice.
+4. **Add a torque-imbalance reward** encouraging more even torque usage across HAA/HFE/KFE joint types (and possibly front/hind or left/right), per mentor's suggestion — e.g. KL divergence between the three joint-type torque distributions, or a term narrowing the gap between their means. Goal: address the front/hind HFE torque asymmetry identified in the 07-06/07-07 entries above, without necessarily claiming this produces the optimal motion. Must be added to both `trainManager.hpp` (`record()` in the active branch, `0.f` in the inactive branch if phase-gated) and `cfg.yaml` per the two-places rule in `CLAUDE.md`.
+5. **Once `lim_h` starts advancing again** under the changes above, drop RSI for Push/Flight/Land and fix RSI to Stand-only initialization (`rsi.phase_ratio` in `cfg.yaml`, currently `[0.3, 0.35, 0.25, 0.1]`) — per mentor feedback that once the jump motion is established, non-Stand RSI starts stop contributing much to training.
+
+**End goal for this plan:** after all five steps and appropriate re-tuning, see a clean wandb action mean/std curve (mean growing small→large, std shrinking large→small over training) — the sanity-check shape the mentor identified as the evidence this methodology is working.

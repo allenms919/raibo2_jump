@@ -36,11 +36,14 @@ import signal
 import numpy as np
 import torch
 from torch.utils.tensorboard import SummaryWriter
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
 
 from ruamel.yaml import YAML, dump, RoundTripDumper
 from raisimGymTorch.env.RaisimGymVecEnv import RaisimGymVecEnv as VecEnv
 from raisimGymTorch.env.bin.rsg_raibot import RaisimGymEnv
-from raisimGymTorch.env.envs.rsg_raibot.train.model import RecurrentActorNetwork
+from raisimGymTorch.env.envs.rsg_raibot.train.model import RecurrentActorNetwork, MLPActorNetwork
 
 # ── keyboard control (tty/termios — works over SSH) ───────────────────────────
 paused            = False
@@ -177,16 +180,18 @@ def _start_keyboard_listener():
 _start_keyboard_listener()
 
 # ── constants ─────────────────────────────────────────────────────────────────
-PHASE_NAMES         = ['Prep', 'Push', 'Flight', 'Land']
+PHASE_NAMES         = ['Stand', 'Push', 'Flight', 'Land']
 N_PHASES            = 4
-_PHASE_ACTIVE_TERMS = ['ph0_active', 'ph1_active', 'ph2_active', 'ph3_active']
 
-def _phase_from_rewards(reward_df):
-    row = reward_df.iloc[0]
-    for p, term in enumerate(_PHASE_ACTIVE_TERMS):
-        if abs(row.get(term, 0.0)) > 1e-9:
-            return p
-    return 0
+JOINT_NAMES = [
+    'LF-HAA', 'LF-HFE', 'LF-KFE',
+    'RF-HAA', 'RF-HFE', 'RF-KFE',
+    'LH-HAA', 'LH-HFE', 'LH-KFE',
+    'RH-HAA', 'RH-HFE', 'RH-KFE',
+]
+_PHASE_COLORS  = ['tab:gray', 'tab:orange', 'tab:blue', 'tab:green']
+_TORQUE_LIMIT  = 87.0   # Nm  — clip threshold in basic_joint_torque
+_SPEED_LIMIT   = 28.5   # rad/s — clip threshold in basic_joint_speed
 
 # ── argument parsing ──────────────────────────────────────────────────────────
 parser = argparse.ArgumentParser(description="raibo2 vertical jump debugger")
@@ -240,21 +245,30 @@ env.load_scaling(os.path.join(weight_dir, "scale"), iteration_number, tester=Tru
 
 # [DEBUG: cmd-tracking]
 _vob_loaded = False
-_vob_scale_vx = _vob_off_vx = _vob_scale_vy = _vob_off_vy = _vob_scale_h = _vob_off_h = 0.0
+_vob_scale_vx = _vob_off_vx = _vob_scale_vy = _vob_off_vy = _vob_scale_vz = _vob_off_vz = 0.0
+_vob_scale_h  = _vob_off_h  = 0.0
 _vob_mean_path = os.path.join(weight_dir, "scale", f"vob_mean{iteration_number}.csv")
 _vob_var_path  = os.path.join(weight_dir, "scale", f"vob_var{iteration_number}.csv")
 if os.path.exists(_vob_mean_path) and os.path.exists(_vob_var_path):
     _v_mean = np.loadtxt(_vob_mean_path, dtype=np.float32)
     _v_var  = np.loadtxt(_vob_var_path,  dtype=np.float32)
     env.wrapper.setValueObStatistics(_v_mean, _v_var, float(1e5))
-    # privileged obs: body_lin_vel body frame [50:53], body_height [53], foot_grf body frame [54:66]
-    _vob_scale_vx = float(np.sqrt(_v_var[50] + 1e-8));  _vob_off_vx = float(_v_mean[50])
-    _vob_scale_vy = float(np.sqrt(_v_var[51] + 1e-8));  _vob_off_vy = float(_v_mean[51])
-    _vob_scale_h  = float(np.sqrt(_v_var[53] + 1e-8));  _vob_off_h  = float(_v_mean[53])
+    # V2: privileged obs no longer lives in actor obs — it's the valueOb tail [ob_dim : ob_dim+16]:
+    # body_lin_vel [ob_dim+0:ob_dim+3], world frame (gv_(0:3) directly — matches ph1/ph2 reward terms,
+    # which track gv_[0]/gv_[1]/gv_[2] directly rather than the body-frame rotated bodyLinearVel_) —
+    # body_height [ob_dim+3], foot_grf [ob_dim+4:ob_dim+16]
+    _vob_scale_vx = float(np.sqrt(_v_var[ob_dim + 0] + 1e-8));  _vob_off_vx = float(_v_mean[ob_dim + 0])
+    _vob_scale_vy = float(np.sqrt(_v_var[ob_dim + 1] + 1e-8));  _vob_off_vy = float(_v_mean[ob_dim + 1])
+    _vob_scale_vz = float(np.sqrt(_v_var[ob_dim + 2] + 1e-8));  _vob_off_vz = float(_v_mean[ob_dim + 2])
+    _vob_scale_h  = float(np.sqrt(_v_var[ob_dim + 3] + 1e-8));  _vob_off_h  = float(_v_mean[ob_dim + 3])
     _vob_loaded = True
 else:
     print("[warn] vob scaling not found — command tracking disabled")
 # [/DEBUG: cmd-tracking]
+
+# ── per-episode body-state CSV: height/velocity/acceleration, one file per debug.py run,
+# overwritten after every episode (see main loop) ─────────────────────────────
+episode_state_csv = os.path.join(weight_dir, f'episode_state_{time.strftime("%Y%m%d_%H%M%S")}.csv')
 
 # Restore command limits
 _limits_path = os.path.join(weight_dir, "command_limits.csv")
@@ -280,7 +294,10 @@ for _ in range(int(iteration_number)):
     env.curriculum_callback()
 
 # ── policy ────────────────────────────────────────────────────────────────────
-policy = RecurrentActorNetwork(ob_dim, act_dim, weight_cfg['recurrent_net']['actor'])
+if weight_cfg.get('environment', {}).get('flags', {}).get('observation_history_input', False):
+    policy = MLPActorNetwork(ob_dim, act_dim, weight_cfg['mlp_net']['actor'])
+else:
+    policy = RecurrentActorNetwork(ob_dim, act_dim, weight_cfg['recurrent_net']['actor'])
 policy.load_state_dict(
     torch.load(weight_path, map_location='cpu')['actor_architecture_state_dict'])
 policy.eval()
@@ -344,6 +361,41 @@ def _print_summary(sums, counts, ep):
             print(f"    {term:<46s}  {mean_val:+.6f}")
     print(f"{'═'*70}\n")
 
+# ── torque-speed scatter figure ───────────────────────────────────────────────
+def _log_torque_speed(writer, ep_torques, ep_speeds, ep_phases, episode):
+    torques = np.array(ep_torques)  # (T, 12)
+    speeds  = np.array(ep_speeds)   # (T, 12)
+    phases  = np.array(ep_phases)   # (T,)
+
+    fig, axes = plt.subplots(4, 3, figsize=(12, 14))
+    fig.suptitle(f'Episode {episode} — Torque-Speed per Joint', fontsize=11)
+
+    for j in range(12):
+        row, col = j // 3, j % 3
+        ax = axes[row, col]
+        for p, color in enumerate(_PHASE_COLORS):
+            mask = phases == p
+            if mask.any():
+                ax.scatter(speeds[mask, j], torques[mask, j],
+                           c=color, s=5, alpha=0.6, label=PHASE_NAMES[p])
+        ax.axvline(_SPEED_LIMIT,  color='red', linewidth=0.8, linestyle='--', alpha=0.5)
+        ax.axhline(_TORQUE_LIMIT, color='red', linewidth=0.8, linestyle='--', alpha=0.5)
+        ax.set_xlim(left=0)
+        ax.set_ylim(bottom=0)
+        ax.set_title(JOINT_NAMES[j], fontsize=9)
+        ax.set_xlabel('Speed (rad/s)', fontsize=7)
+        ax.set_ylabel('Torque (Nm)',   fontsize=7)
+        ax.tick_params(labelsize=6)
+
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    if handles:
+        fig.legend(handles, labels, loc='upper right', fontsize=8, markerscale=2)
+
+    plt.tight_layout()
+    writer.add_figure('debug/torque_speed_per_joint', fig, global_step=episode)
+    writer.flush()
+    plt.close(fig)
+
 # ── TensorBoard writer ────────────────────────────────────────────────────────
 tb_log_dir = f"runs/debug_iter_{iteration_number}"
 writer = SummaryWriter(log_dir=tb_log_dir)
@@ -396,6 +448,7 @@ while not quit_flag:
     episode   += 1
     hidden     = None
     prev_phase = -1
+    already_reset = False  # set True once env.step() auto-resets internally (see done[0] branch below)
     sums, counts = _new_accumulators()
 
     # [DEBUG: cmd-tracking]
@@ -403,6 +456,11 @@ while not quit_flag:
     # [/DEBUG: cmd-tracking]
 
     ref_traj_log = []
+    ep_torques   = []   # per-step (12,) arrays
+    ep_speeds    = []
+    ep_phases_ts = []   # phase index per step
+    ep_heights   = []   # per-step body height above ground (m)
+    ep_vels      = []   # per-step vertical velocity, world frame (m/s) — matches gv_[2]
 
     # Read initial obs and reverse-normalize to get raw command values
     init_obs = env.observe(False)
@@ -433,7 +491,7 @@ while not quit_flag:
             break
 
         obs_raw = env.observe(False)
-        obs = obs_raw[0] if isinstance(obs_raw, tuple) else obs_raw
+        obs, vobs = obs_raw if isinstance(obs_raw, tuple) else (obs_raw, None)
 
         if mode == 'play':
             ref_idx = min(step, len(play_traj) - 1)
@@ -454,32 +512,51 @@ while not quit_flag:
         step_time = time.time() - t0
 
         reward_df = env.get_reward_info()
-        phase = _phase_from_rewards(reward_df)
+        # If this step ended the episode, VectorizedEnvironment::perAgentStep() already auto-reset
+        # the env inside env.step() above — the live getters below would return the freshly
+        # RSI-sampled NEXT episode's phase/joint-stats/contacts, not this (terminal) step's. Use the
+        # last* snapshots (taken in reset_env() before the overwrite) instead in that case.
+        if done[0]:
+            phase = env.get_last_jump_phase()
+            max_torque, max_speed = env.get_last_joint_stats()
+            tau_j, vel_j = env.get_last_per_joint_stats()
+            contacts = env.get_last_contact_debug_info()
+        else:
+            phase = env.get_jump_phase()
+            max_torque, max_speed = env.get_joint_stats()
+            tau_j, vel_j = env.get_per_joint_stats()
+            contacts = env.get_contact_debug_info()
         _accumulate(phase, reward_df, sums, counts)
 
         # ── TensorBoard: joint stats + phase ─────────────────────────────────
-        max_torque, max_speed = env.get_joint_stats()
         writer.add_scalar("debug/max_joint_torque_Nm",   max_torque, global_step)
         writer.add_scalar("debug/max_joint_speed_rad_s", max_speed,  global_step)
         writer.add_scalar("debug/phase",                 phase,      global_step)
         writer.flush()
         global_step += 1
+        ep_torques.append(tau_j.copy())
+        ep_speeds.append(vel_j.copy())
+        ep_phases_ts.append(phase)
         # ─────────────────────────────────────────────────────────────────────
 
         # [DEBUG: cmd-tracking]
-        # privileged obs: body_lin_vel body frame vx[50], vy[51], height[53]
-        if _vob_loaded and phase == 2:
-            _flight_vx_sum += float(obs[0, 50]) * _vob_scale_vx + _vob_off_vx
-            _flight_vy_sum += float(obs[0, 51]) * _vob_scale_vy + _vob_off_vy
-            _flight_steps  += 1
-            _peak_height = max(_peak_height, float(obs[0, 53]) * _vob_scale_h + _vob_off_h)
+        # V2: privileged obs lives in valueOb tail, not actor obs — vx[ob_dim+0], vy[ob_dim+1], height[ob_dim+3]
+        if _vob_loaded and vobs is not None:
+            _height = float(vobs[0, ob_dim + 3]) * _vob_scale_h + _vob_off_h
+            _vel_z  = float(vobs[0, ob_dim + 2]) * _vob_scale_vz + _vob_off_vz
+            ep_heights.append(_height)
+            ep_vels.append(_vel_z)
+            if phase == 2:
+                _flight_vx_sum += float(vobs[0, ob_dim + 0]) * _vob_scale_vx + _vob_off_vx
+                _flight_vy_sum += float(vobs[0, ob_dim + 1]) * _vob_scale_vy + _vob_off_vy
+                _flight_steps  += 1
+                _peak_height = max(_peak_height, _height)
         # [/DEBUG: cmd-tracking]
 
         if phase != prev_phase:
             print(f"  → Phase {phase} ({PHASE_NAMES[phase]})")
             prev_phase = phase
 
-        contacts = env.get_contact_debug_info()
         contact_str = f"  contacts: {contacts}" if contacts else ""
         print(f"    step {step:4d}  |  reward {reward[0]:+.4f}  "
               f"τ_max {max_torque:5.1f} Nm  ω_max {max_speed:5.1f} rad/s{contact_str}")
@@ -490,13 +567,34 @@ while not quit_flag:
 
         if done[0]:
             reason = env.get_jump_done_reason()
-            reason_str = {1: "SUCCESS", 2: "FALL", 3: "TIMEOUT", 4: "FLIP"}.get(reason, f"UNKNOWN({reason})")
+            reason_str = {1: "SUCCESS", 2: "FALL", 3: "TIMEOUT", 4: "FLIP",
+                          5: "CROUCH_TOO_LOW", 6: "PUSH_TIMEOUT",
+                          7: "FLIGHT_TOO_SHORT"}.get(reason, f"UNKNOWN({reason})")
             body_name = env.get_last_terminal_body_name()
             body_str  = f"  |  body: {body_name}" if body_name else ""
             print(f"  Terminal at step {step}  |  reason: {reason_str}{body_str}")
+            already_reset = True  # VectorizedEnvironment::perAgentStep() already reset the env inside env.step()
             break
     else:
         print(f"  Timeout at step {n_steps - 1}")
+
+    if ep_torques:
+        _log_torque_speed(writer, ep_torques, ep_speeds, ep_phases_ts, episode)
+
+    if ep_heights:
+        _heights = np.array(ep_heights)
+        _vels    = np.array(ep_vels)
+        _accels  = np.zeros_like(_vels)
+        _accels[1:] = (_vels[1:] - _vels[:-1]) / control_dt  # finite-difference of velocity
+        with open(episode_state_csv, 'w', newline='') as _f:
+            _w = csv.writer(_f)
+            _w.writerow(['step', 'phase', 'height_m', 'velocity_mps', 'acceleration_mps2'])
+            for i in range(len(_heights)):
+                _w.writerow([i, ep_phases_ts[i], f'{_heights[i]:.6f}',
+                             f'{_vels[i]:.6f}', f'{_accels[i]:.6f}'])
+        print(f"  [state] {len(_heights)} steps saved → {episode_state_csv}")
+    elif not _vob_loaded:
+        print("  [state] vob scaling not found — height/velocity/acceleration CSV skipped")
 
     _print_summary(sums, counts, episode)
 
@@ -547,14 +645,21 @@ while not quit_flag:
                 _w.writerow([i] + [f'{v:.6f}' for v in jq])
         print(f"  [ref] {len(ref_traj_log)} steps saved → {ref_traj_csv}")
 
-    if pending_h_cmd is not None or pending_vx_cmd is not None or pending_vy_cmd is not None:
+    has_override = pending_h_cmd is not None or pending_vx_cmd is not None or pending_vy_cmd is not None
+    if has_override:
         new_h  = pending_h_cmd  if pending_h_cmd  is not None else h_cmd
         new_vx = pending_vx_cmd if pending_vx_cmd is not None else vx_cmd
         new_vy = pending_vy_cmd if pending_vy_cmd is not None else vy_cmd
         env.set_fixed_command(new_h, new_vx, new_vy)
         print(f"  [cmd override] h={new_h:.2f} m  vx={new_vx:+.2f} m/s  vy={new_vy:+.2f} m/s")
 
-    env.reset()
+    # Skip the reset if the env already auto-reset itself (inside env.step(), when done[0] fired) and
+    # no command override was given — calling reset() again would just discard that state and draw a
+    # second, unrelated RSI/command sample, which is what was making the pose shown during this wait
+    # unreliable. Still needed when: no auto-reset happened (manual 'r' reset, or the rare true-timeout
+    # fallthrough), or a command override needs to be applied (the auto-reset's command draw predates it).
+    if has_override or not already_reset:
+        env.reset()
 
 writer.close()
 input("\n[debug] Close RaisimUnity first, then press Enter to shut down the server...")

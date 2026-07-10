@@ -61,6 +61,10 @@ class ENVIRONMENT : public RaisimGymEnv {
       server_ = std::make_unique<raisim::RaisimServer>(world_.get());
       server_->launchServer(port);
       server_->focusOn(robot);
+
+      bool visualizeHeightRuler;
+      READ_YAML(bool, visualizeHeightRuler, cfg["flags"]["visualize_height_ruler"])
+      if (visualizeHeightRuler) addHeightRuler();
     }
 
     /// create controller and train manager
@@ -120,30 +124,30 @@ class ENVIRONMENT : public RaisimGymEnv {
   void updateInputs() {
     controller_.setJumpPhase(manager_.getJumpPhase());
     controller_.setMaxHeight(manager_.getMaxHeight());
-    controller_.setBodyLinVelWorld(manager_.getBodyLinVelWorld());
-    controller_.setBodyHeightAboveGround(manager_.getBodyHeightAboveGround());
-    controller_.setFootGRF(manager_.getFootGRF());
     controller_.updateObservation(world_.get());
     manager_.updateAsymObservation(heightMap_);
   }
 
-  void observe(Eigen::Ref<EigenVec> ob) final {
+  // Builds the actor obs: historyInput_=true stacks the noised 44-dim state across history frames;
+  // historyInput_=false noises just the state portion of the flat cmd(4)+state(44) fallback vector.
+  Eigen::VectorXf buildActorObs() {
     if (historyInput_) {
-      controller_.updateHistory(
-          manager_.randomizeObservation(controller_.getObservation()).cast<float>());
-      ob = controller_.getHistory();
-    } else {
-      ob = manager_.randomizeObservation(controller_.getObservation()).cast<float>();
+      controller_.updateHistory(manager_.randomizeState(controller_.getState()).cast<float>());
+      return controller_.getHistory();
     }
+    Eigen::VectorXd flat = controller_.getObservation();  // cmd(4) + state(44)
+    flat.tail(raibotController::STATE_DIM) = manager_.randomizeState(flat.tail(raibotController::STATE_DIM));
+    return flat.cast<float>();
+  }
+
+  void observe(Eigen::Ref<EigenVec> ob) final {
+    ob = buildActorObs();
   }
 
   void observe(Eigen::Ref<EigenVec> ob, Eigen::Ref<EigenVec> valueOb) final {
-    if (historyInput_) {
-      RSFATAL("Not implemented")
-    } else {
-      ob = manager_.randomizeObservation(controller_.getObservation()).cast<float>();
-      valueOb = controller_.getObservation().cast<float>();  // asymObsDim_=0; critic sees actor obs
-    }
+    ob = buildActorObs();
+    valueOb.head(obDim_) = ob;
+    valueOb.tail(manager_.getAsymObsDim()) = manager_.getAsymObservation().cast<float>();  // critic-only privileged obs
   }
 
   bool isTerminalState(float &terminalReward) final {
@@ -166,10 +170,29 @@ class ENVIRONMENT : public RaisimGymEnv {
   }
 
   std::pair<double, double> getJointStats() const { return manager_.getJointStats(); }
+  std::vector<double> getPerJointStats() const { return manager_.getPerJointStats(); }
   void setFixedCommand(double h, double vx, double vy) { manager_.setFixedCommand(h, vx, vy); }
   int getJumpDoneReason() const { return manager_.getJumpDoneReason(); }
+  int getJumpPhase() const { return manager_.getJumpPhase(); }
   std::string getContactDebugInfo() const { return manager_.getContactDebugInfo(); }
   std::string getLastTerminalBodyName() const { return manager_.getLastTerminalBodyName(); }
+
+  int getLastJumpPhase() const { return manager_.getLastJumpPhase(); }
+  std::pair<double, double> getLastJointStats() const { return manager_.getLastJointStats(); }
+  std::vector<double> getLastPerJointStats() const { return manager_.getLastPerJointStats(); }
+  std::string getLastContactDebugInfo() const { return manager_.getLastContactDebugInfo(); }
+
+  // [TEST] tester.py support — see trainManager::setDisableSuccessTerminal/forceJumpPhase.
+  void setDisableSuccessTerminal(bool disable) { manager_.setDisableSuccessTerminal(disable); }
+  void setDisableAutoJumpCommand(bool disable) { manager_.setDisableAutoJumpCommand(disable); }
+  int getLiveJumpDoneReason() const { return manager_.getLiveJumpDoneReason(); }
+  void forceJumpPhase(int phase) {
+    manager_.forceJumpPhase(phase);
+    // Push the override into the controller's observation immediately rather than waiting for the
+    // next updateInputs() at the end of step() — otherwise the action computed from the very next
+    // observe() call would still carry the pre-override phase bit for one extra control step.
+    controller_.setJumpPhase(phase);
+  }
 
   void setSeed(int seed) final {
     manager_.setSeed(seed);
@@ -186,6 +209,39 @@ class ENVIRONMENT : public RaisimGymEnv {
   int getAsymObsDim() final { return manager_.getAsymObsDim(); }
 
  private:
+  // World-fixed height reference for video review (e.g. showing a mentor the actual jump height):
+  // a vertical rod at (kRulerX, kRulerY, 0) with tick marks sticking out in +x, every 0.1m up to
+  // kRulerMaxHeight_, every 0.5m ("major") drawn longer/red rather than short/gray. No text is
+  // possible here — RaisimServer's visual API (addVisualBox/Cylinder/...) has no label/text
+  // primitive — so height is read by counting major ticks, same as a real ruler.
+  void addHeightRuler() {
+    constexpr double kRulerX          = -1.0;
+    constexpr double kRulerY          = -1.0;
+    constexpr double kRulerMaxHeight_ = 2.0;
+    constexpr double kMinorSpacing    = 0.1;
+    constexpr int    kMajorEvery      = 5;      // every 5th minor tick (0.5m) is major
+    constexpr double kMinorTickLen    = 0.08;
+    constexpr double kMajorTickLen    = 0.2;
+
+    auto *rod = server_->addVisualCylinder("height_ruler_rod", 0.01, kRulerMaxHeight_,
+                                            0.2, 0.2, 0.2, 1.0);
+    rod->setPosition(kRulerX, kRulerY, kRulerMaxHeight_ / 2.0);
+
+    int nTicks = static_cast<int>(kRulerMaxHeight_ / kMinorSpacing + 1e-6);
+    for (int i = 0; i <= nTicks; ++i) {
+      double h = i * kMinorSpacing;
+      bool isMajor = (i % kMajorEvery == 0);
+      double tickLen = isMajor ? kMajorTickLen : kMinorTickLen;
+      auto *tick = isMajor
+          ? server_->addVisualBox("height_ruler_tick_" + std::to_string(i),
+                                   tickLen, 0.01, 0.01, 1.0, 0.0, 0.0, 1.0)
+          : server_->addVisualBox("height_ruler_tick_" + std::to_string(i),
+                                   tickLen, 0.01, 0.01, 0.5, 0.5, 0.5, 1.0);
+      tick->setPosition(kRulerX + tickLen / 2.0, kRulerY, h);
+    }
+  }
+
+
   int simulation_per_control_ = 1;
   bool visualizable_ = false;
   bool historyInput_ = false;

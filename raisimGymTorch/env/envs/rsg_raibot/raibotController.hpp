@@ -17,6 +17,12 @@ class raibotController {
 
  public:
 
+  /// V2 obs layout: cmd(4, non-stacked) ++ [phase(2) + proprio(42)] stacked across history frames.
+  static constexpr int CMD_DIM     = 4;   // max_height, vx, vy, yaw (body frame) — current frame only
+  static constexpr int PHASE_DIM   = 2;   // 2-bit Gray code: 00=Stand, 01=Push, 11=Flight, 10=Land
+  static constexpr int PROPRIO_DIM = 42;  // orientation(3)+angvel(3)+joints(12)+jointvel(12)+prevaction(12)
+  static constexpr int STATE_DIM   = PHASE_DIM + PROPRIO_DIM;  // 44; this is what gets stacked across history
+
   bool create(raisim::World *world) {
     raibot_ = reinterpret_cast<raisim::ArticulatedSystem*>(world->getObject("robot"));
 
@@ -50,17 +56,16 @@ class raibotController {
     raibot_->setGeneralizedForce(Eigen::VectorXd::Zero(gvDim_));
 
     /// vector dimensions
-    obDim_ = 66;  // 4 cmd + 42 proprioception + 4 phase + 3 body_lin_vel + 1 body_height + 12 foot_grf (3D×4 feet); all in body frame
+    obDim_ = CMD_DIM + STATE_DIM;  // 48; flat single-frame obs (used only when historyInput_=false)
     estDim_ = 8;
     actionDim_ = nJoints_;
 
     actionMean_.setZero(actionDim_);
     actionStd_.setZero(actionDim_);
-    obDouble_.setZero(obDim_);
+    cmdCurrent_.setZero(CMD_DIM);
+    stateRaw_.setZero(STATE_DIM);
+    obFlat_.setZero(obDim_);
     command_.setZero();
-    bodyLinVelWorld_.setZero();
-    bodyHeightAboveGround_ = 0.0;
-    footGRF_.setZero();
 
     /// action scaling
     actionMean_ = gc_init_.tail(nJoints_);
@@ -72,10 +77,11 @@ class raibotController {
     footFrameIndices_.push_back(raibot_->getFrameIdxByName("LH_S2F"));
     footFrameIndices_.push_back(raibot_->getFrameIdxByName("RH_S2F"));
 
-    /// history config
-    historySelected_ = {0, 2, 5, 10, 20};
+    /// history config: state(phase+proprio) snapshots stacked at these lags (control steps back)
+    historySelected_ = {0, 1, 2, 4, 8, 16, 30};
     history_.resize(historySelected_.back() + 1);
-    historyFloat_.setZero(historySelected_.size() * obDim_);
+    for (auto &h : history_) h.setZero(STATE_DIM);
+    historyFloat_.setZero(CMD_DIM + historySelected_.size() * STATE_DIM);
 
     updateObservation(world);
 
@@ -91,9 +97,11 @@ class raibotController {
     command_ << 0., 0., 0.;
     updateObservation(world);
     for (int i = 0; i < history_.size(); ++i) {
-      history_[i].setZero(obDim_);
-      history_[i] = obDouble_.cast<float>();
+      history_[i] = stateRaw_.cast<float>();
     }
+    historyFloat_.head(CMD_DIM) = cmdCurrent_.cast<float>();
+    for (int i = 0; i < historySelected_.size(); ++i)
+      historyFloat_.segment(CMD_DIM + i * STATE_DIM, STATE_DIM) = history_[historySelected_[i]];
     return true;
   }
 
@@ -115,51 +123,39 @@ class raibotController {
     raisim::Vec<4> quat;
     quat[0] = gc_[3]; quat[1] = gc_[4]; quat[2] = gc_[5]; quat[3] = gc_[6];
     raisim::quatToRotMat(quat, rot_);
-    bodyLinearVel_ = rot_.e().transpose() * gv_.head(3);
     bodyAngularVel_ = rot_.e().transpose() * gv_.segment(3, 3);
     raibot_->getPdTarget(pTarget_, vTarget_);
-    raisim::Vec<3> fpos;
-    Eigen::Vector4d footHeights;
-
-    for (int i = 0; i < footFrameIndices_.size(); ++i) {
-      raibot_->getFramePosition(footFrameIndices_[i], fpos);
-      footHeights[i] = fpos[2];
-    }
 
     /// rotate vx/vy command from world frame into body frame; yaw rate is a scalar (unchanged)
     Eigen::Vector3d cmd_body;
     cmd_body[0] = rot_.e()(0,0) * command_[0] + rot_.e()(1,0) * command_[1];
     cmd_body[1] = rot_.e()(0,1) * command_[0] + rot_.e()(1,1) * command_[1];
     cmd_body[2] = command_[2];
+    cmdCurrent_ << max_height_,                /// max height command [m]            [0]
+        cmd_body;                              /// velocity commands body frame       [1:4]
 
-    obDouble_ << max_height_,                  /// max height command [m]            [0]
-        cmd_body,                              /// velocity commands body frame       [1:4]
-        /// jump phase one-hot (phases 0=prep, 1=push, 2=flight, 3=land)  MLP only    [4:8]
-        (double)(jumpPhase_ == 0),
-        (double)(jumpPhase_ == 1),
-        (double)(jumpPhase_ == 2),
-        (double)(jumpPhase_ == 3),
-        /// proprioceptive quantities — GRU input                                      [8:50]
-        rot_.e().row(2).transpose(),           /// body orientation: z-axis           [8:11]
-        bodyAngularVel_,                       /// body angular velocity               [11:14]
-        gc_.tail(12),                          /// joint angles                        [14:26]
-        gv_.tail(12),                          /// joint velocity                      [26:38]
-        pTarget_.tail(12),                     /// previous action                     [38:50]
-        /// privileged observations — all in body frame — GRU input                   [50:66]
-        bodyLinearVel_,                        /// body linear velocity body frame     [50:53]
-        bodyHeightAboveGround_,                /// body height above ground (m)        [53]
-        footGRF_.col(0),                       /// LF GRF body frame [fx,fy,fz]        [54:57]
-        footGRF_.col(1),                       /// RF GRF body frame [fx,fy,fz]        [57:60]
-        footGRF_.col(2),                       /// LH GRF body frame [fx,fy,fz]        [60:63]
-        footGRF_.col(3);                       /// RH GRF body frame [fx,fy,fz]        [63:66]
+    /// jump phase as 2-bit Gray code (00=Stand, 01=Push, 11=Flight, 10=Land):
+    /// each transition flips exactly one bit — stacked across history this exposes
+    /// time-since-transition without needing a separate timer feature.
+    double bit1 = (jumpPhase_ == 2 || jumpPhase_ == 3) ? 1.0 : 0.0;  // 0=pre-takeoff, 1=post-takeoff
+    double bit0 = (jumpPhase_ == 1 || jumpPhase_ == 2) ? 1.0 : 0.0;  // 0=steady state, 1=active transition
+
+    stateRaw_ << bit1, bit0,                   /// phase Gray code                    [0:2]
+        rot_.e().row(2).transpose(),           /// body orientation: z-axis           [2:5]
+        bodyAngularVel_,                       /// body angular velocity              [5:8]
+        gc_.tail(12),                          /// joint angles                       [8:20]
+        gv_.tail(12),                          /// joint velocity                     [20:32]
+        pTarget_.tail(12);                     /// previous action                    [32:44]
   }
 
-  void updateHistory(const Eigen::VectorXf &ob) {
+  // state: 44-dim [phase(2), proprio(42)] snapshot for this step (already noised by caller).
+  void updateHistory(const Eigen::VectorXf &state) {
     std::rotate(history_.begin(), history_.begin()+1, history_.end());
-    history_[history_.size() - 1] = ob.head(obDim_);
+    history_[history_.size() - 1] = state;
 
+    historyFloat_.head(CMD_DIM) = cmdCurrent_.cast<float>();  // cmd is never stacked — current frame only
     for (int i = 0; i < historySelected_.size(); ++i)
-      historyFloat_.segment(i * obDim_, obDim_) = history_[historySelected_[i]];
+      historyFloat_.segment(CMD_DIM + i * STATE_DIM, STATE_DIM) = history_[historySelected_[i]];
   }
 
   void setCommand(const Eigen::Ref<EigenVec>& command) {
@@ -173,7 +169,15 @@ class raibotController {
 
   Eigen::Vector3d getCommand() { return command_; }
 
-  const Eigen::VectorXd& getObservation() { return obDouble_; }
+  // 44-dim [phase, proprio] snapshot for this step — feeds updateHistory() (via trainManager's noise pass).
+  const Eigen::VectorXd& getState() { return stateRaw_; }
+
+  // Flat 48-dim (cmd + state) fallback, used only when historyInput_=false.
+  const Eigen::VectorXd& getObservation() {
+    obFlat_.head(CMD_DIM) = cmdCurrent_;
+    obFlat_.tail(STATE_DIM) = stateRaw_;
+    return obFlat_;
+  }
 
   const Eigen::VectorXf& getHistory() { return historyFloat_; }
 
@@ -182,12 +186,6 @@ class raibotController {
   void setJumpPhase(int phase) { jumpPhase_ = phase; }
 
   void setMaxHeight(double h) { max_height_ = h; }
-
-  void setBodyLinVelWorld(const Eigen::Vector3d& v) { bodyLinVelWorld_ = v; }
-
-  void setBodyHeightAboveGround(double h) { bodyHeightAboveGround_ = h; }
-
-  void setFootGRF(const Eigen::Matrix<double, 3, 4>& grf) { footGRF_ = grf; }
 
   int getEstDim() const { return estDim_; }
 
@@ -226,7 +224,6 @@ private:
   Eigen::VectorXd gc_;
   Eigen::VectorXd gv_;
   raisim::Mat<3,3> rot_;
-  Eigen::Vector3d bodyLinearVel_;
   Eigen::Vector3d bodyAngularVel_;
   std::vector<size_t> footFrameIndices_;
 
@@ -236,10 +233,9 @@ private:
   int jumpPhase_ = 0;
   double max_height_ = 0.0;
   Eigen::Vector3d command_;
-  Eigen::Vector3d bodyLinVelWorld_;
-  double bodyHeightAboveGround_ = 0.0;
-  Eigen::Matrix<double, 3, 4> footGRF_;
-  Eigen::VectorXd obDouble_;
+  Eigen::Vector4d cmdCurrent_;   // [max_height, vx_body, vy_body, yaw_rate] — current frame only
+  Eigen::VectorXd stateRaw_;     // 44-dim [phase(2), proprio(42)] — stacked across history
+  Eigen::VectorXd obFlat_;       // 48-dim cmd+state fallback (historyInput_=false only)
 
   std::vector<int> historySelected_;
   std::vector<Eigen::VectorXf> history_;

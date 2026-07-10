@@ -122,6 +122,11 @@ class RaisimGymVecEnv:
         """Returns (max_torque_Nm, max_speed_rad_s) over 12 joints from the last step."""
         return self.wrapper.getJointStats()
 
+    def get_per_joint_stats(self):
+        """Returns (torques, speeds) each shape (12,) in Nm and rad/s (absolute values)."""
+        raw = np.array(self.wrapper.getPerJointStats(), dtype=np.float32)
+        return raw[:12], raw[12:]
+
     def set_fixed_command(self, h, vx, vy):
         """Override command for the next episode. Sets randomize=false in CommandCurriculum."""
         self.wrapper.setFixedCommand(h, vx, vy)
@@ -130,6 +135,10 @@ class RaisimGymVecEnv:
         """Returns jumpDoneReason_ from env[0]: 0=ongoing, 1=success, 2=fall, 3=timeout."""
         return self.wrapper.getJumpDoneReason()
 
+    def get_jump_phase(self):
+        """Returns jumpPhase_ from env[0]: 0=stand, 1=push, 2=flight, 3=land."""
+        return self.wrapper.getJumpPhase()
+
     def get_contact_debug_info(self):
         """Returns all current (non-skip) contacts as a string: 'BODY_NAME[self|ext] ...'"""
         return self.wrapper.getContactDebugInfo()
@@ -137,3 +146,49 @@ class RaisimGymVecEnv:
     def get_last_terminal_body_name(self):
         """Returns the body name that triggered the contact-loop terminal last episode (saved before auto-reset)."""
         return self.wrapper.getLastTerminalBodyName()
+
+    def get_last_jump_phase(self):
+        """Returns the phase of the step that just ended (saved before auto-reset overwrites jumpPhase_)."""
+        return self.wrapper.getLastJumpPhase()
+
+    def get_last_joint_stats(self):
+        """Same as get_joint_stats(), but for the step that just ended (saved before auto-reset)."""
+        return self.wrapper.getLastJointStats()
+
+    def get_last_per_joint_stats(self):
+        """Same as get_per_joint_stats(), but for the step that just ended (saved before auto-reset)."""
+        raw = np.array(self.wrapper.getLastPerJointStats(), dtype=np.float32)
+        return raw[:12], raw[12:]
+
+    def get_last_contact_debug_info(self):
+        """Same as get_contact_debug_info(), but for the step that just ended (saved before auto-reset)."""
+        return self.wrapper.getLastContactDebugInfo()
+
+    # [TEST] tester.py support ------------------------------------------------------------------
+
+    def set_auto_reset(self, enabled):
+        """When False, a terminated env is left as-is inside step() instead of being silently
+        reset — call reset() explicitly once ready to continue. Used by tester.py so a fall/
+        timeout/flip can actually be observed instead of being overwritten within the same step()."""
+        self.wrapper.setAutoReset(enabled)
+
+    def set_disable_success_terminal(self, disable):
+        """When True, reaching the phase-dependent success milestone no longer ends the episode —
+        lets tester.py watch many jump cycles back-to-back in one long free-running episode."""
+        self.wrapper.setDisableSuccessTerminal(disable)
+
+    def set_disable_auto_jump_command(self, disable):
+        """When True, suppresses the randomly-timed Stand->Push jump command — Stand persists until
+        force_jump_phase(1) is called explicitly. Push->Flight->Land->Stand remain physics-driven."""
+        self.wrapper.setDisableAutoJumpCommand(disable)
+
+    def get_live_jump_done_reason(self):
+        """Live jumpDoneReason_ from env[0] (0=ongoing, 1=success, 2=fall, 3=timeout, 4=flip).
+        Unlike get_jump_done_reason(), this isn't a reset_env()-time snapshot — use this instead
+        when auto-reset is disabled, since reset_env() (and thus the snapshot) never runs then."""
+        return self.wrapper.getLiveJumpDoneReason()
+
+    def force_jump_phase(self, phase):
+        """Immediately force env[0]'s jump phase (0=Stand, 1=Push, 2=Flight, 3=Land), bypassing
+        the normal FSM transition legality check."""
+        self.wrapper.forceJumpPhase(phase)

@@ -22,25 +22,30 @@ class CommandCurriculum {
  public:
 
   void init(const Yaml::Node& cfg) {
-    randomize_ = cfg["randomize"].As<bool>();
-    fixed_h_   = cfg["fixed_h"].As<double>();
-    fixed_vx_  = cfg["fixed_vx"].As<double>();
-    fixed_vy_  = cfg["fixed_vy"].As<double>();
+    randomize_   = cfg["randomize"].As<bool>();
+    vx_override_ = cfg["vx_override"].template As<bool>(false);
+    fixed_h_     = cfg["fixed_h"].As<double>();
+    fixed_vx_    = cfg["fixed_vx"].As<double>();
+    fixed_vy_    = cfg["fixed_vy"].As<double>();
 
     h_start_           = cfg["h_start"].As<double>();
     h_max_             = cfg["h_max"].As<double>();
     double xy_start    = cfg["xy_start"].As<double>();
     advance_delta_xy_  = cfg["advance_delta_xy"].As<double>();
     advance_delta_h_   = cfg["advance_delta_h"].As<double>();
+    advance_delta_x_   = cfg["advance_delta_x"].template As<double>(advance_delta_xy_);
     quality_thresh_xy_ = cfg["quality_threshold_xy"].As<double>();
     quality_thresh_h_  = cfg["quality_threshold_h"].As<double>();
+    quality_thresh_x_  = cfg["quality_threshold_x"].template As<double>(quality_thresh_xy_);
     quality_rate_      = cfg["quality_rate"].As<double>();
     success_threshold_ = cfg["success_threshold"].As<double>();
 
     // Static state: only initialize limits on the first env's init call.
     static bool initialized = false;
     if (!initialized) {
-      lim_px_ = lim_nx_ = lim_py_ = lim_ny_ = xy_start;
+      double px_start = cfg["px_start"].template As<double>(xy_start);
+      lim_px_ = px_start;
+      lim_nx_ = lim_py_ = lim_ny_ = xy_start;
       lim_h_  = 0.0;
       initialized = true;
     }
@@ -77,7 +82,7 @@ class CommandCurriculum {
     // XY quality: >= / <= so that vx_cmd==0 pushes to both px and nx buffers,
     // seeding them with zero-drift evidence before nonzero commands are introduced.
     if (vx_cmd_ >= 0.0)
-      buf_px_.push_back(success && std::abs(mean_vx - vx_cmd_) < quality_thresh_xy_);
+      buf_px_.push_back(success && std::abs(mean_vx - vx_cmd_) < quality_thresh_x_);
     if (vx_cmd_ <= 0.0)
       buf_nx_.push_back(success && std::abs(mean_vx - vx_cmd_) < quality_thresh_xy_);
     if (vy_cmd_ >= 0.0)
@@ -126,10 +131,8 @@ class CommandCurriculum {
     };
 
     if (passRate(buf_h_)  >= quality_rate_) lim_h_  = std::min(lim_h_ + advance_delta_h_, h_max_ - h_start_);
-    if (passRate(buf_px_) >= quality_rate_) lim_px_ += advance_delta_xy_;
-    if (passRate(buf_nx_) >= quality_rate_) lim_nx_ += advance_delta_xy_;
-    if (passRate(buf_py_) >= quality_rate_) lim_py_ += advance_delta_xy_;
-    if (passRate(buf_ny_) >= quality_rate_) lim_ny_ += advance_delta_xy_;
+    if (passRate(buf_px_) >= quality_rate_) lim_px_ += advance_delta_x_;
+    // lim_nx_, lim_py_, lim_ny_ never advance in this config
   }
 
   void sampleCommand(std::mt19937& gen) {
@@ -150,46 +153,52 @@ class CommandCurriculum {
       return;
     }
 
-    // Step 2 — Pick quadrant
-    std::uniform_int_distribution<int> quadDist(0, 3);
-    int q = quadDist(gen);
-    double a, b; // ellipse semi-axes for this quadrant
-    switch (q) {
-      case 0: a = lim_px_; b = lim_py_; break;  // +x +y
-      case 1: a = lim_nx_; b = lim_py_; break;  // -x +y
-      case 2: a = lim_nx_; b = lim_ny_; break;  // -x -y
-      default: a = lim_px_; b = lim_ny_; break; // +x -y
-    }
-
-    // Step 3 — Pick angle within quadrant [0, pi/2]
-    double theta = uni(gen) * M_PI_2;
-    double cosT  = std::cos(theta);
-    double sinT  = std::sin(theta);
-
-    // Step 4 — Ellipse boundary radius in direction theta
-    double r_max = 0.0;
-    if (a > 0.0 && b > 0.0) {
-      double denom = std::sqrt(b * b * cosT * cosT + a * a * sinT * sinT);
-      r_max = (a * b) / denom;
-    }
-
-    // Step 5 — Bimodal radius (remaining 95% split 45/50)
-    double r;
-    double u = uni(gen);
-    if (u < (45.0 / 95.0)) {
-      r = uni(gen) * 0.8 * r_max;
+    // Step 2 — Set vx/vy
+    if (lim_py_ == 0.0 && lim_ny_ == 0.0) {
+      // x-only: bimodal sampling in [0, lim_px_] (positive only when lim_nx_=0)
+      double u = uni(gen);
+      double r = (u < (45.0/95.0)) ? uni(gen)*0.8*lim_px_ : 0.8*lim_px_ + uni(gen)*0.2*lim_px_;
+      vx_cmd_ = r;
+      vy_cmd_ = 0.0;
     } else {
-      r = 0.8 * r_max + uni(gen) * 0.2 * r_max;
-    }
+      // General: quadrant + ellipse sampling
+      std::uniform_int_distribution<int> quadDist(0, 3);
+      int q = quadDist(gen);
+      double a, b;
+      switch (q) {
+        case 0: a = lim_px_; b = lim_py_; break;
+        case 1: a = lim_nx_; b = lim_py_; break;
+        case 2: a = lim_nx_; b = lim_ny_; break;
+        default: a = lim_px_; b = lim_ny_; break;
+      }
 
-    // Step 6 — Apply quadrant signs
-    double raw_vx = r * cosT;
-    double raw_vy = r * sinT;
-    switch (q) {
-      case 0: vx_cmd_ = +raw_vx; vy_cmd_ = +raw_vy; break;
-      case 1: vx_cmd_ = -raw_vx; vy_cmd_ = +raw_vy; break;
-      case 2: vx_cmd_ = -raw_vx; vy_cmd_ = -raw_vy; break;
-      default: vx_cmd_ = +raw_vx; vy_cmd_ = -raw_vy; break;
+      double theta = uni(gen) * M_PI_2;
+      double cosT  = std::cos(theta);
+      double sinT  = std::sin(theta);
+
+      double r_max = 0.0;
+      if (a > 0.0 && b > 0.0) {
+        double denom = std::sqrt(b*b*cosT*cosT + a*a*sinT*sinT);
+        r_max = (a * b) / denom;
+      }
+
+      double u = uni(gen);
+      double r = (u < (45.0/95.0)) ? uni(gen)*0.8*r_max : 0.8*r_max + uni(gen)*0.2*r_max;
+
+      double raw_vx = r * cosT;
+      double raw_vy = r * sinT;
+      switch (q) {
+        case 0: vx_cmd_ = +raw_vx; vy_cmd_ = +raw_vy; break;
+        case 1: vx_cmd_ = -raw_vx; vy_cmd_ = +raw_vy; break;
+        case 2: vx_cmd_ = -raw_vx; vy_cmd_ = -raw_vy; break;
+        default: vx_cmd_ = +raw_vx; vy_cmd_ = -raw_vy; break;
+      }
+
+      // vx_override: fix vx/vy while still sampling h
+      if (vx_override_) {
+        vx_cmd_ = fixed_vx_;
+        vy_cmd_ = fixed_vy_;
+      }
     }
 
     // Step 7 — Height command (independent draw)
@@ -262,12 +271,15 @@ class CommandCurriculum {
 
   // Config (identical across all envs; stored per-instance for local reads)
   double advance_delta_xy_  = 0.0;
+  double advance_delta_x_   = 0.0;
   double advance_delta_h_   = 0.1;
   double quality_thresh_xy_ = 0.1;
+  double quality_thresh_x_  = 0.1;
   double quality_thresh_h_  = 0.1;
   double quality_rate_      = 0.80;
   double success_threshold_ = 0.50;
   bool   randomize_         = false;
+  bool   vx_override_       = false;
   double fixed_h_ = 0.7, fixed_vx_ = 0.0, fixed_vy_ = 0.0;
 
   // Per-episode flight vel accumulator (per-instance: tracks this env's current episode)
