@@ -122,20 +122,19 @@ class ENVIRONMENT : public RaisimGymEnv {
   }
 
   void updateInputs() {
-    controller_.setJumpPhase(manager_.getJumpPhase());
     controller_.setMaxHeight(manager_.getMaxHeight());
     controller_.updateObservation(world_.get());
     manager_.updateAsymObservation(heightMap_);
   }
 
-  // Builds the actor obs: historyInput_=true stacks the noised 44-dim state across history frames;
-  // historyInput_=false noises just the state portion of the flat cmd(4)+state(44) fallback vector.
+  // Builds the actor obs: historyInput_=true stacks the noised 42-dim state across history frames;
+  // historyInput_=false noises just the state portion of the flat cmd(4)+state(42) fallback vector.
   Eigen::VectorXf buildActorObs() {
     if (historyInput_) {
       controller_.updateHistory(manager_.randomizeState(controller_.getState()).cast<float>());
       return controller_.getHistory();
     }
-    Eigen::VectorXd flat = controller_.getObservation();  // cmd(4) + state(44)
+    Eigen::VectorXd flat = controller_.getObservation();  // cmd(4) + state(42)
     flat.tail(raibotController::STATE_DIM) = manager_.randomizeState(flat.tail(raibotController::STATE_DIM));
     return flat.cast<float>();
   }
@@ -171,6 +170,7 @@ class ENVIRONMENT : public RaisimGymEnv {
 
   std::pair<double, double> getJointStats() const { return manager_.getJointStats(); }
   std::vector<double> getPerJointStats() const { return manager_.getPerJointStats(); }
+  std::vector<double> getPerJointStatsSigned() const { return manager_.getPerJointStatsSigned(); }
   void setFixedCommand(double h, double vx, double vy) { manager_.setFixedCommand(h, vx, vy); }
   int getJumpDoneReason() const { return manager_.getJumpDoneReason(); }
   int getJumpPhase() const { return manager_.getJumpPhase(); }
@@ -188,10 +188,6 @@ class ENVIRONMENT : public RaisimGymEnv {
   int getLiveJumpDoneReason() const { return manager_.getLiveJumpDoneReason(); }
   void forceJumpPhase(int phase) {
     manager_.forceJumpPhase(phase);
-    // Push the override into the controller's observation immediately rather than waiting for the
-    // next updateInputs() at the end of step() — otherwise the action computed from the very next
-    // observe() call would still carry the pre-override phase bit for one extra control step.
-    controller_.setJumpPhase(phase);
   }
 
   void setSeed(int seed) final {

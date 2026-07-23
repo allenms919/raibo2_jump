@@ -33,50 +33,95 @@ namespace motor
 
 static constexpr double GEAR_RATIO = 7.154;
 
+// Original manufacturer-fit motor-space curve (breakpoints at motor speed 179.0871/238.3159/
+// 252.2438 rad/s, i.e. ~25.04/33.32/35.27 rad/s in joint space after /GEAR_RATIO). Commented
+// out, not deleted, for a 07-20 test swap against the simplified joint-space model below —
+// pending exact numbers from mentor. Restore this if the simplified model doesn't hold up.
+// double getSaturatedTorqueAtMotorSpeed (
+//     const double &actuatorTorque,
+//     const double &actuatorSpeed)
+// {
+//   if (actuatorSpeed * actuatorTorque <= 0)
+//   {
+//     return actuatorTorque;
+//   }
+//
+//   double motorSpeed = actuatorSpeed * GEAR_RATIO;
+//   double motorTorque = actuatorTorque / GEAR_RATIO;
+//
+//   if (std::abs(motorSpeed) < 179.0871)
+//   {
+//     if (motorSpeed > 0) {
+//       motorTorque = std::min(12.68, motorTorque);
+//     } else {
+//       motorTorque = std::max(-12.68, motorTorque);
+//     }
+//   }
+//   else if (std::abs(motorSpeed) < 238.3159)
+//   {
+//     if (motorSpeed > 0) {
+//       motorTorque = std::min(-0.1497 * motorSpeed + 39.6241, motorTorque);
+//     } else {
+//       motorTorque = std::max(-0.1497 * motorSpeed - 39.6241, motorTorque);
+//     }
+//   }
+//   else if (std::abs(motorSpeed) < 252.2438)
+//   {
+//     if (motorSpeed > 0) {
+//       motorTorque = std::min(
+//           -0.0096 * motorSpeed * motorSpeed + 4.4327 * motorSpeed - 506.3985, motorTorque);
+//     } else {
+//       motorTorque = std::max(
+//           0.0096 * motorSpeed * motorSpeed + 4.4327 * motorSpeed + 506.3985, motorTorque);
+//     }
+//   }
+//   else
+//   {
+//     motorTorque = 0.;
+//   }
+//
+//   return motorTorque * GEAR_RATIO;
+// }
+
+// Simplified joint-space model, widened braking/regen quadrants (07-23; driving-quadrant shape
+// from 07-20 test unchanged: flat 80 Nm to 20 rad/s, linear taper to 0 Nm at 30 rad/s — same shape
+// as basic_joint_torqueSpeed's reward curve in trainManager.hpp, so the actual applied torque and
+// the reward penalty agree on one hardware model in quadrants I/III). Quadrants II/IV (braking:
+// torque and speed have opposite signs) were previously left completely unclipped by design (real
+// motors can typically brake harder than they drive — see the KAIST Hound MOR paper,
+// arXiv:2312.17507, Fig. 3(a): the operating region trapezoid is wider in the braking/regen
+// quadrants than the driving ones, since back-EMF adds voltage margin beyond what the battery
+// alone supplies) — but "unclipped" allowed torque up to the raised 1000 Nm actuation limit
+// (Bug 4, simulate_motor_specs.md), which showed up as e.g. 200 Nm during crouch-descent braking.
+// Exact real motor parameters (Kt/Kv/R/Vbus) for Raibo2's actuators to compute the paper's actual
+// widened boundary aren't available, so this is a symmetric, conservative approximation instead:
+// one continuous line, valid across all signed speed, that is flat +80 Nm up to 20 rad/s, tapers
+// through 0 at 30 rad/s (identical to the old driving-quadrant taper), and continues past zero —
+// now covering the braking quadrant — down to -80 Nm by 40 rad/s, flat beyond. Mirrored for the
+// opposite sign to get the corresponding floor. Operates directly in joint space (actuatorTorque/
+// actuatorSpeed are already joint-space values, same as the retired motor-space fit above) — no
+// gear-ratio conversion needed since these numbers were given in joint space to begin with.
+static constexpr double kPeakTorque = 80.0, kFlatSpeed = 20.0, kZeroSpeed = 30.0;
+static constexpr double kSlope = kPeakTorque / (kZeroSpeed - kFlatSpeed);  // 8.0 Nm per rad/s
+
+// τ_upper(speed): ceiling on torque at a given *signed* speed — flat +peak for speed<=20
+// (quadrant I driving), tapering through 0 at speed=30, continuing to -peak by speed=40
+// (quadrant IV braking, now bounded instead of unclipped), flat beyond. Exposed (not a local
+// lambda) so trainManager.hpp's basic_joint_torqueSpeed reward can share the exact same curve
+// as the physics clip below, rather than duplicating these numbers (07-23).
+inline double getUpperTorqueBoundAtSpeed(double speed) {
+  double raw = kPeakTorque - kSlope * (speed - kFlatSpeed);
+  return std::min(kPeakTorque, std::max(-kPeakTorque, raw));
+}
+
 double getSaturatedTorqueAtMotorSpeed (
     const double &actuatorTorque,
     const double &actuatorSpeed)
 {
-  if (actuatorSpeed * actuatorTorque <= 0)
-  {
-    return actuatorTorque;
-  }
+  double upper = getUpperTorqueBoundAtSpeed(actuatorSpeed);    // binds in quadrants I/IV
+  double lower = -getUpperTorqueBoundAtSpeed(-actuatorSpeed);  // mirrored: binds in quadrants II/III
 
-  double motorSpeed = actuatorSpeed * GEAR_RATIO;
-  double motorTorque = actuatorTorque / GEAR_RATIO;
-
-  if (std::abs(motorSpeed) < 179.0871)
-  {
-    if (motorSpeed > 0) {
-      motorTorque = std::min(12.68, motorTorque);
-    } else {
-      motorTorque = std::max(-12.68, motorTorque);
-    }
-  }
-  else if (std::abs(motorSpeed) < 238.3159)
-  {
-    if (motorSpeed > 0) {
-      motorTorque = std::min(-0.1497 * motorSpeed + 39.6241, motorTorque);
-    } else {
-      motorTorque = std::max(-0.1497 * motorSpeed - 39.6241, motorTorque);
-    }
-  }
-  else if (std::abs(motorSpeed) < 252.2438)
-  {
-    if (motorSpeed > 0) {
-      motorTorque = std::min(
-          -0.0096 * motorSpeed * motorSpeed + 4.4327 * motorSpeed - 506.3985, motorTorque);
-    } else {
-      motorTorque = std::max(
-          0.0096 * motorSpeed * motorSpeed + 4.4327 * motorSpeed + 506.3985, motorTorque);
-    }
-  }
-  else
-  {
-    motorTorque = 0.;
-  }
-
-  return motorTorque * GEAR_RATIO;
+  return std::min(upper, std::max(lower, actuatorTorque));
 }
 
 } // namespace motor

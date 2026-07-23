@@ -17,11 +17,16 @@ class raibotController {
 
  public:
 
-  /// V2 obs layout: cmd(4, non-stacked) ++ [phase(2) + proprio(42)] stacked across history frames.
+  /// V2 obs layout: cmd(4, non-stacked) ++ proprio(42) stacked across history frames. Jump phase is
+  /// not part of the actor observation at all (07-14/15, per mentor feedback 07-10) — the actor has
+  /// no ground-truth phase signal on real hardware, so it shouldn't condition on one; the critic
+  /// still sees the full 2-bit Gray code via trainManager.hpp's asymObservation_ (privileged,
+  /// non-stacked, critic-only). A "jump command active" bit was briefly given to the actor here too,
+  /// but reverted (07-15): Raibo2 has no contact sensing, so that bit's off-transition at Flight->Land
+  /// would have required detecting touchdown — exactly the phase-inference problem being avoided.
   static constexpr int CMD_DIM     = 4;   // max_height, vx, vy, yaw (body frame) — current frame only
-  static constexpr int PHASE_DIM   = 2;   // 2-bit Gray code: 00=Stand, 01=Push, 11=Flight, 10=Land
   static constexpr int PROPRIO_DIM = 42;  // orientation(3)+angvel(3)+joints(12)+jointvel(12)+prevaction(12)
-  static constexpr int STATE_DIM   = PHASE_DIM + PROPRIO_DIM;  // 44; this is what gets stacked across history
+  static constexpr int STATE_DIM   = PROPRIO_DIM;  // 42; this is what gets stacked across history
 
   bool create(raisim::World *world) {
     raibot_ = reinterpret_cast<raisim::ArticulatedSystem*>(world->getObject("robot"));
@@ -56,7 +61,7 @@ class raibotController {
     raibot_->setGeneralizedForce(Eigen::VectorXd::Zero(gvDim_));
 
     /// vector dimensions
-    obDim_ = CMD_DIM + STATE_DIM;  // 48; flat single-frame obs (used only when historyInput_=false)
+    obDim_ = CMD_DIM + STATE_DIM;  // 46; flat single-frame obs (used only when historyInput_=false)
     estDim_ = 8;
     actionDim_ = nJoints_;
 
@@ -69,6 +74,15 @@ class raibotController {
 
     /// action scaling
     actionMean_ = gc_init_.tail(nJoints_);
+    // Bias HAA 7° outward (mentor feedback, 07-10): action sampling centers here instead of pure
+    // standing pose, to speed up discovery of the desired push motion. Single fixed adjustment,
+    // not phase-dependent. Same flare convention as gc_push_/gc_flight_/gc_land_/gc_takeoff_
+    // (LF/LH +7°, RF/RH -7°); joint order is [LF,RF,LH,RH] x [HAA,HFE,KFE].
+    constexpr double kHaaFlare = 0.122173;  // 7 deg in rad
+    actionMean_(0) += kHaaFlare;
+    actionMean_(3) -= kHaaFlare;
+    actionMean_(6) += kHaaFlare;
+    actionMean_(9) -= kHaaFlare;
     actionStd_.setConstant(0.5);
 
     /// foot frame indices
@@ -77,8 +91,15 @@ class raibotController {
     footFrameIndices_.push_back(raibot_->getFrameIdxByName("LH_S2F"));
     footFrameIndices_.push_back(raibot_->getFrameIdxByName("RH_S2F"));
 
-    /// history config: state(phase+proprio) snapshots stacked at these lags (control steps back)
-    historySelected_ = {0, 1, 2, 4, 8, 16, 30};
+    /// history config: state(proprio) snapshots stacked at these lags (control steps back).
+    /// Contiguous 0-5 (0-0.05s @ control_dt=0.01s), replacing the old sparse {0,1,2,4,8,16,30}
+    /// (0-0.3s) — 07-15: jump phase is now fully out of the actor obs (critic-only), so the long
+    /// sparse tail's main justification (implicitly inferring phase-relative timing) is gone; a
+    /// short contiguous window covers observed fast-exploit timescales (self-collision/thigh-
+    /// contact patterns previously seen developing over 3-4 steps) while giving the network several
+    /// adjacent finite-difference points to denoise velocity/acceleration estimates against
+    /// observation_rand noise, rather than a single noisy 2-3 point difference.
+    historySelected_ = {0, 1, 2, 3, 4, 5};
     history_.resize(historySelected_.back() + 1);
     for (auto &h : history_) h.setZero(STATE_DIM);
     historyFloat_.setZero(CMD_DIM + historySelected_.size() * STATE_DIM);
@@ -134,21 +155,14 @@ class raibotController {
     cmdCurrent_ << max_height_,                /// max height command [m]            [0]
         cmd_body;                              /// velocity commands body frame       [1:4]
 
-    /// jump phase as 2-bit Gray code (00=Stand, 01=Push, 11=Flight, 10=Land):
-    /// each transition flips exactly one bit — stacked across history this exposes
-    /// time-since-transition without needing a separate timer feature.
-    double bit1 = (jumpPhase_ == 2 || jumpPhase_ == 3) ? 1.0 : 0.0;  // 0=pre-takeoff, 1=post-takeoff
-    double bit0 = (jumpPhase_ == 1 || jumpPhase_ == 2) ? 1.0 : 0.0;  // 0=steady state, 1=active transition
-
-    stateRaw_ << bit1, bit0,                   /// phase Gray code                    [0:2]
-        rot_.e().row(2).transpose(),           /// body orientation: z-axis           [2:5]
-        bodyAngularVel_,                       /// body angular velocity              [5:8]
-        gc_.tail(12),                          /// joint angles                       [8:20]
-        gv_.tail(12),                          /// joint velocity                     [20:32]
-        pTarget_.tail(12);                     /// previous action                    [32:44]
+    stateRaw_ << rot_.e().row(2).transpose(),  /// body orientation: z-axis           [0:3]
+        bodyAngularVel_,                       /// body angular velocity              [3:6]
+        gc_.tail(12),                          /// joint angles                       [6:18]
+        gv_.tail(12),                          /// joint velocity                     [18:30]
+        pTarget_.tail(12);                     /// previous action                    [30:42]
   }
 
-  // state: 44-dim [phase(2), proprio(42)] snapshot for this step (already noised by caller).
+  // state: 42-dim [proprio] snapshot for this step (already noised by caller).
   void updateHistory(const Eigen::VectorXf &state) {
     std::rotate(history_.begin(), history_.begin()+1, history_.end());
     history_[history_.size() - 1] = state;
@@ -169,10 +183,10 @@ class raibotController {
 
   Eigen::Vector3d getCommand() { return command_; }
 
-  // 44-dim [phase, proprio] snapshot for this step — feeds updateHistory() (via trainManager's noise pass).
+  // 42-dim [proprio] snapshot for this step — feeds updateHistory() (via trainManager's noise pass).
   const Eigen::VectorXd& getState() { return stateRaw_; }
 
-  // Flat 48-dim (cmd + state) fallback, used only when historyInput_=false.
+  // Flat 46-dim (cmd + state) fallback, used only when historyInput_=false.
   const Eigen::VectorXd& getObservation() {
     obFlat_.head(CMD_DIM) = cmdCurrent_;
     obFlat_.tail(STATE_DIM) = stateRaw_;
@@ -182,8 +196,6 @@ class raibotController {
   const Eigen::VectorXf& getHistory() { return historyFloat_; }
 
   int getObDim() const { return obDim_; }
-
-  void setJumpPhase(int phase) { jumpPhase_ = phase; }
 
   void setMaxHeight(double h) { max_height_ = h; }
 
@@ -230,12 +242,11 @@ private:
   int obDim_;
   int estDim_;
   int actionDim_;
-  int jumpPhase_ = 0;
   double max_height_ = 0.0;
   Eigen::Vector3d command_;
-  Eigen::Vector4d cmdCurrent_;   // [max_height, vx_body, vy_body, yaw_rate] — current frame only
-  Eigen::VectorXd stateRaw_;     // 44-dim [phase(2), proprio(42)] — stacked across history
-  Eigen::VectorXd obFlat_;       // 48-dim cmd+state fallback (historyInput_=false only)
+  Eigen::VectorXd cmdCurrent_;   // [max_height, vx_body, vy_body, yaw_rate] — current frame only
+  Eigen::VectorXd stateRaw_;     // 42-dim [proprio] — stacked across history
+  Eigen::VectorXd obFlat_;       // 46-dim cmd+state fallback (historyInput_=false only)
 
   std::vector<int> historySelected_;
   std::vector<Eigen::VectorXf> history_;

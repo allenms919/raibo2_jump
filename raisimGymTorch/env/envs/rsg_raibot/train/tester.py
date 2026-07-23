@@ -59,6 +59,14 @@ _PHASE_COLORS  = ['tab:gray', 'tab:orange', 'tab:blue', 'tab:green']
 _TORQUE_LIMIT  = 87.0   # Nm    — clip threshold in basic_joint_torque
 _SPEED_LIMIT   = 28.5   # rad/s — clip threshold in basic_joint_speed
 
+# Motor hardware torque-speed curve: flat 80 Nm up to 20 rad/s, then linearly
+# down to 0 Nm at 30 rad/s.
+_MOTOR_SPEED_KNEE  = 20.0  # rad/s
+_MOTOR_SPEED_MAX   = 30.0  # rad/s
+_MOTOR_TORQUE_MAX  = 80.0  # Nm
+_MOTOR_LIMIT_SPEEDS  = [0.0, _MOTOR_SPEED_KNEE, _MOTOR_SPEED_MAX]
+_MOTOR_LIMIT_TORQUES = [_MOTOR_TORQUE_MAX, _MOTOR_TORQUE_MAX, 0.0]
+
 
 def _log_episode_plots(writer, times, torques, speeds, phases, episode):
     """Logs three phase-colored scatter figures for one episode to TensorBoard's IMAGES tab:
@@ -96,8 +104,8 @@ def _log_episode_plots(writer, times, torques, speeds, phases, episode):
 
     fig, ax = plt.subplots(figsize=(6, 5))
     _phase_scatter(ax, speeds, torques)
-    ax.axvline(_SPEED_LIMIT, color='red', linewidth=0.8, linestyle='--', alpha=0.5)
-    ax.axhline(_TORQUE_LIMIT, color='red', linewidth=0.8, linestyle='--', alpha=0.5)
+    ax.plot(_MOTOR_LIMIT_SPEEDS, _MOTOR_LIMIT_TORQUES,
+            color='red', linewidth=0.8, linestyle='--', alpha=0.5)
     ax.set_xlim(left=0); ax.set_ylim(bottom=0)
     ax.set_xlabel('Speed (rad/s)'); ax.set_ylabel('Torque (Nm)')
     ax.set_title(f'Episode {episode} — Torque vs Speed')
@@ -324,7 +332,7 @@ while not quit_flag:
             reason = env.get_live_jump_done_reason()
             reason_str = {2: "FALL", 3: "TIMEOUT", 4: "FLIP",
                           5: "CROUCH_TOO_LOW", 6: "PUSH_TIMEOUT",
-                          7: "FLIGHT_TOO_SHORT"}.get(reason, f"UNKNOWN({reason})")
+                          7: "FLIGHT_TOO_SHORT", 8: "LAND_TIMEOUT"}.get(reason, f"UNKNOWN({reason})")
             print(f"  Terminal at step {step}  |  reason: {reason_str}")
             break
     else:

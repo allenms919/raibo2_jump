@@ -26,6 +26,7 @@ PYBIND11_MODULE(RAISIMGYM_TORCH_ENV_NAME, m) {
     .def("step", &VectorizedEnvironment<ENVIRONMENT>::step)
     .def("setSeed", &VectorizedEnvironment<ENVIRONMENT>::setSeed)
     .def("rewardInfo", &VectorizedEnvironment<ENVIRONMENT>::getRewardInfo)
+    .def("phaseInfo",  &VectorizedEnvironment<ENVIRONMENT>::getPhaseInfo)  // [DEBUG] per-env jump phase
     .def("close", &VectorizedEnvironment<ENVIRONMENT>::close)
     .def("isTerminalState", &VectorizedEnvironment<ENVIRONMENT>::isTerminalState)
     .def("setSimulationTimeStep", &VectorizedEnvironment<ENVIRONMENT>::setSimulationTimeStep)
@@ -66,6 +67,7 @@ PYBIND11_MODULE(RAISIMGYM_TORCH_ENV_NAME, m) {
     .def("setCurriculumLimits",     &VectorizedEnvironment<ENVIRONMENT>::setCurriculumLimits)
     .def("getJointStats",           &VectorizedEnvironment<ENVIRONMENT>::getJointStats)
     .def("getPerJointStats",        &VectorizedEnvironment<ENVIRONMENT>::getPerJointStats)
+    .def("getPerJointStatsSigned",  &VectorizedEnvironment<ENVIRONMENT>::getPerJointStatsSigned)
     .def("setFixedCommand",         &VectorizedEnvironment<ENVIRONMENT>::setFixedCommand)
     .def("getJumpDoneReason",          &VectorizedEnvironment<ENVIRONMENT>::getJumpDoneReason)
     .def("getJumpPhase",               &VectorizedEnvironment<ENVIRONMENT>::getJumpPhase)

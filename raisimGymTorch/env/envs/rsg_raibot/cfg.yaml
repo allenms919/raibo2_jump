@@ -8,7 +8,8 @@ environment:
   num_threads: 12
   simulation_dt: 0.0025
   control_dt: 0.01
-  max_time: 6.0
+  max_time: 4.0
+  urdf_actuation_limit: 10000.0    # Nm; RaiSim's own hard torque clamp (setActuationLimits), decoupled from flags.simulate_motor_specs (07-24). Keep at 1000 for normal training (simulate_motor_specs:True needs this raised well above any real PD demand — see simulate_motor_specs.md). For a debug.py test of the *true* unclipped PD response (no MOR), set flags.simulate_motor_specs:false and this to something like 200 to see how far torque actually peaks above the assumed ~90Nm real hardware limit.
   server_port: 8081
   terrain_reset_n: 1
   jump_command:
@@ -16,7 +17,7 @@ environment:
     delay_max: 2.0
     no_jump_prob: 0.0   # fraction of Stand-reaching episodes (RSI-Stand-start or Land-start) that never receive a jump command
   rsi:
-    phase_ratio: [0.3, 0.35, 0.25, 0.1]   # [stand, push, flight, land] — must sum to 1 (normalized defensively anyway)
+    phase_ratio: [0.5, 0.4, 0.1]   # [push, flight, land] — must sum to 1 (normalized defensively anyway); no Stand-start (07-15, see trainManager.hpp create()'s RSI comment); of the 50% Push-start slice, kPushStandFrac_=0.5 (trainManager.hpp) splits it 25%/25% of ALL episodes: gc_init_ (stand) / gc_push_ (full crouch); of the 40% Flight-start slice, reset_env() splits it 20%/20% of ALL episodes: ascending gc_takeoff_ (original) / descending gc_flight_ @ h=0.64m, vz∈[-1.768,-0.938] (07-17, added to increase Land-phase sample density)
   command:
     randomize: true       # if false, use fixed_command every episode; no curriculum
     vx_override: true    # fix vx/vy to fixed_vx/vy while still sampling h from curriculum
@@ -24,17 +25,19 @@ environment:
     fixed_vx: 0.0         # [used when randomize: false, or vx_override: true]
     fixed_vy: 0.0         # [used when randomize: false, or vx_override: true]
     h_start: 0.8                     # minimum (and initial) height command (m); never goes below this
-    h_max: 1.8                       # maximum height command (m); lim_h never exceeds h_max - h_start
+    h_max: 1.8                       # maximum height command (m); lim_h never exceeds h_max - h_start; 1.8->1.5 (07-18, see claude/summary.md); 1.5->1.3 (07-20): 1.5m spent too much of Push chasing peak height at near-hardware-limit torque — testing whether a more realistic ceiling, paired with a stronger basic_joint_torque penalty, converges on balanced torque usage instead of overuse
     px_start: 0.0                    # initial lim_px (positive-x / forward vx); others start at xy_start
     xy_start: 0.0                    # initial limit for lim_nx, lim_py, lim_ny
     advance_delta_xy: 0.0            # lim_nx/lim_py/lim_ny never advance
     advance_delta_x: 0.05            # lim_px advances by this amount per curriculum update
-    advance_delta_h: 0.05            # limit increment per curriculum update (m)
+    advance_delta_h: 0.01            # limit increment per curriculum update (m); matches h_cmd's 0.01m sampling grid so each advance unlocks exactly one new rung; 0.05->0.01 (07-23, back to the finer pre-07-16 grid) — the first-rung bootstrap that existed to soften a coarser 0.05m jump is no longer needed at this granularity, see commandCurriculum.hpp
     quality_threshold_xy: 0.05       # max allowed |mean_flight_vel - cmd| for nx/py/ny axes
     quality_threshold_x: 0.05        # max allowed |mean_vx - vx_cmd| for lim_px advancement
-    quality_threshold_h: 0.1         # max allowed |peak_height - h_cmd| (m)
-    quality_rate: 0.80              # fraction of eval episodes that must pass (success && quality) to advance a limit
+    quality_threshold_h_ratio: 0.041667  # 1/24; max allowed |peak_height - h_cmd| is h_cmd * this ratio (07-23, replaces the old fixed quality_threshold_h) — e.g. a 1.2m h_cmd gets a 0.05m tolerance, scaling down proportionally for lower height commands instead of one fixed tolerance across the whole range
+    quality_rate: 0.85              # fraction of eval episodes that must pass (success && quality) to advance a limit
     success_threshold: 0.90         # minimum eval success rate (jumpDoneReason==1) before any limit advances
+    v_takeoff_start: 1.0            # land-discovery curriculum (07-20): initial/current Flight-start RSI takeoff vertical speed (m/s); replaces the old kMaxHeight_-tied ascending-takeoff sampling and the descending-mid-flight RSI branch entirely — see trainManager.hpp's reset_env() Flight-start case
+    advance_vz: 0.1                 # takeoffVz_ += this whenever land_rate (Flight-start episodes' success rate specifically) clears quality_rate_ above; only active before lim_h starts advancing (forcePushFromStand takes over RSI after that)
   flags:
     initial_state_rand: False
     terrain_shape_rand: False
@@ -45,14 +48,14 @@ environment:
     joint_gain_rand: False
     joint_friction_rand: True
     simulation_dt_rand: True
-    action_delay_rand: False
+    action_delay_rand: True
     simulate_motor_specs: True
     time_related_commands: False
     observation_history_input: True   # V2 MLP actor: history-stacked obs (see mlp_net.actor)
-    base_inertia_rand: False
+    base_inertia_rand: True
     simulate_sudden_slip: True
     visualize_height_scan: False
-    visualize_height_ruler: False   # world-fixed tick-marked rod at (-1.0,-1.0,0), 0-2.0m, minor 0.1m / major 0.5m — for video reference
+    visualize_height_ruler: True   # world-fixed tick-marked rod at (-1.0,-1.0,0), 0-2.0m, minor 0.1m / major 0.5m — for video reference
     jump_mode: True
   curriculum:
     terrain: [0, 0.01, 0.994]
@@ -64,27 +67,31 @@ environment:
     near_zero_start: [0, 0.01, 0.993]
     noise: [0.0, 1.0, 0.0]
   reward:
-    cmd_angular: -1.5 >> -1.5
-    basic_joint_torque: 0.0 >> -0.8            # max over 12 joints; scale=35.265, alpha=0.05855; raw=1.0@60Nm, 10.0@80Nm; clip=15@~83Nm
-    basic_joint_speed: 0.0 >> -0.5             # max over 12 joints; scale=12.2, alpha=0.0730; raw=0.336@16rad/s, 1.0@20rad/s; clip@~28.5rad/s
-    basic_smoothness: 0.0 >> -5.0
+    cmd_angular: -3.0 >> -3.0
+    # basic_joint_torque: 0.0 >> -0.8            # superseded by basic_joint_torqueSpeed below (07-20, restored 07-23); commented out, not deleted — kept as a simpler reference to restore/compare against
+    # basic_joint_speed: 0.0 >> -0.7             # superseded by basic_joint_torqueSpeed below (07-20, restored 07-23)
+    basic_joint_torqueSpeed: 0.0 >> -0.8         # restored 07-23 (briefly reverted to separate basic_joint_torque/basic_joint_speed above); braking/regen quadrants (II/IV) widened to match robotParameter.hpp's motor::getUpperTorqueBoundAtSpeed() (07-23, matching the KAIST Hound MOR paper arXiv:2312.17507's wider braking trapezoid) — driving quadrants (I/III) unchanged: max over 12 joints of alpha*(exp(tauEff^2/scale^2)-1), scale=35.265, alpha=0.05855; tauEff = |torque| rescaled onto the 0-80 effective scale using the ceiling (driving) or deadband-and-headroom (braking) from the shared MOR curve; raw=10.0 at the 80Nm peak regardless of speed or quadrant; clipped at 15; near_zero_start curriculum
+    basic_smoothness: 0.0 >> -1.0
     basic_haa_pos: 0.0 >> -7.0    # deviation^2 from phase target HAA (gc_init_/gc_push_/gc_flight_/gc_land_); mean over 4 legs, all phases; 10x weight in Stand, 5x weight in Flight; near_zero_start curriculum
     basic_hfe_pos: 0.0 >> -7.0    # deviation^2 from phase target HFE, all phases incl. push; mean over 4 legs; 10x weight in Stand, 5x weight in Flight; near_zero_start curriculum
     basic_kfe_pos: 0.0 >> -3.5    # deviation^2 from phase target KFE, all phases incl. push; mean over 4 legs; 10x weight in Stand, 5x weight in Flight; near_zero_start curriculum
-    basic_orientation: 3.0 >> 3.0                 # exp(-46*(1-base_z_world)); unified from ph0_stand/ph1_push/ph2_flight/ph3_land _orientation; active every phase; correction curriculum
+    basic_orientation: 2.0 >> 2.0                 # exp(-46*(1-base_z_world)); unified from ph0_stand/ph1_push/ph2_flight/ph3_land _orientation; active every phase; correction curriculum; 3.0->2.0 (07-23) to shrink Land's dense per-step reward rate, part of closing the Land-oscillation local optimum (see kLandPhaseTimeout_/kSuccessTerminalReward)
     basic_roll_pitch: -0.5 >> -1.0                # raw = |roll_rate| + |pitch_rate| (body frame, rad/s); linear, not quadratic; raw=1.0 at 1 rad/s roll or pitch alone; active every phase; correction curriculum
+    basic_drift: -3.0 >> -3.0                     # raw = dx²+dy² (m²), horizontal drift from position at entry into the current phase; active every phase (07-16, generalized from the old Land-only ph3_land_position); -3.0 coeff → -0.03 at 0.1m drift, -0.75 at 0.5m, -3.0 at 1.0m; correction curriculum (no-op, flat start==end)
+    basic_foot_slip: 0.0 >> -0.4                 # raw = footSlippage_ (mean over contacting feet of squared horizontal foot velocity, m²/s²); active every phase; coeff carried over from the last time this was tuned (2026-07-02 checkpoint), not yet re-validated against the current jump-mode reward scale; near_zero_start curriculum
     # ── Jump mode rewards (4-phase: stand / push / flight / land) ──────────────
     # Phase 0 — Stand
-    ph0_stand_foot_contact: 1.0 >> 1.0
+    ph0_stand_foot_contact: 0.0 >> 0.0
     # Phase 1 — Push
-    ph1_push_vert_vel_aligned: 8.0 >> 3.0        # vz_clipped^2 * exp(-17.2*(1-base_z_world)); clip under 2.0 m/s vertical; 07-08-21-54-33 form squared, but no crouch-height scaling; gated to activate only once body height has ever dropped below 0.33m this Push visit (latched via pushMinHeight_); correction curriculum
-    ph1_push_crouch: 500.0 >> 500.0              # raw = max(0, prevHeight - height); active only while descending (vz<0) and only until body height has ever dropped below 0.33m this Push visit (latched via pushMinHeight_); correction curriculum
+    ph1_push_vert_vel_aligned: 15.0 >> 4.0        # vz_clipped * exp(-17.2*(1-base_z_world)); linear in vz (07-18, was vz_clipped^2 — squared form disproportionately rewarded velocity near the 2.0 m/s clip, suspected of motivating excessive torque to chase it); clip under 2.0 m/s vertical; no crouch-height scaling; gated to activate only once body height has ever dropped below 0.40m this Push visit (latched via pushMinHeight_); correction curriculum; coeff 8.0>>3.0 -> 15.0>>5.0 (07-18) to compensate for the linear form's lower reward magnitude at a given vz relative to the squared form
+    ph1_push_vert_accel_aligned: 0.4 >> 0.4      # world-frame vertical accel (finite diff of gv_[2]) * exp(-17.2*(1-base_z_world)); clipped at 15 m/s^2, positive (upward) only — negative accel gets zero, not a penalty; same everBelowCrouchThresh latch as vert_vel_aligned; added 07-14 to give the deep-crouch moment (vz~0, torque near peak) a positive counterweight to basic_joint_torque/ph1_push_torque_imbalance_*, which vert_vel_aligned alone can't provide right at the turning point; correction curriculum; start coeff 2.0->0.5 (07-15, alongside vert_vel_aligned's down-scale) since the original end value was already a first guess, not tuned
+    ph1_push_crouch: 100.0 >> 100.0              # raw = max(0, prevHeight - height); active only while descending (vz<0) and only until body height has ever dropped below 0.40m this Push visit (latched via pushMinHeight_); correction curriculum
+    ph1_push_torque_imbalance_leg: 0.0 >> -0.4     # raw = min(5, (mean(var_haa,var_hfe,var_kfe)/100)^2.32193); var_* = variance of |torque| across 4 legs, same joint type; raw(100)=1, raw(200)=5; near_zero_start curriculum; re-enabled 07-14 at -0.4 (was zeroed 07-13 after -0.5 blocked crouch discovery — see claude/summary.md)
+    ph1_push_torque_imbalance_type: 0.0 >> -0.4    # raw = min(5, (var(haa_mean,hfe_mean,kfe_mean)/100)^2.32193); *_mean = mean |torque| across 4 legs; raw(100)=1, raw(200)=5; near_zero_start curriculum; re-enabled 07-14 at -0.4 (was zeroed 07-13 after -0.5 blocked crouch discovery — see claude/summary.md)
     # Phase 2 — Flight
     ph2_flight_vel: 10.0 >> 10.0                   # exp(-4*||v_world - v_req||^2) * orient_gate; ascending only (vz>=0); vz_req = sqrt(2g*(h_cmd-z)); correction curriculum; restored value from project history (05-13/14 + 06-24/25 k tightening), not yet retuned for the new push scaling
-    # ph2_flight_increment: 0.0 >> 0.0               # commented out; raw = z - z_prev, only while z < 2.5m fixed target; correction curriculum — allowed an unpenalized HAA-tucking exploit during the high-vz start of Flight; switched back to flight_vel, which gates on orientation
     # Phase 3 — Land
     ph3_land_foot_contact: 1.0 >> 1.0
-    ph3_land_position: -3.0 >> -3.0        # quadratic penalty: raw = dx²+dy² (m²); -3.0 coeff → -0.03 at 0.1m drift
   command_limit:
     forward: 0.0 >> 2.0
     backward: 0.0 >> 1.0
@@ -108,6 +115,6 @@ recurrent_net:
 
 mlp_net:
   actor:
-    architecture: [512, 256, 128]   # input: 4 cmd + 7*44 history (phase+proprio) = 312-dim; output: 12-dim action
+    architecture: [512, 256, 128]   # input: 4 cmd + 6*42 history (proprio only, no phase) = 256-dim; output: 12-dim action
   critic:
     architecture: [512, 256, 128]

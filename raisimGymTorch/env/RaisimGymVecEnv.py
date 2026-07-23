@@ -106,6 +106,12 @@ class RaisimGymVecEnv:
     def get_reward_info(self):
         return pd.DataFrame(self.wrapper.rewardInfo())
 
+    def get_phase_info(self):
+        """Per-env jump phase (shape (num_envs,), int), captured at the same instant as
+        get_reward_info()'s last-step snapshot — unlike get_jump_phase() (env[0] only), this
+        covers every env, so it can be used to mask/group per-env reward samples by phase."""
+        return np.asarray(self.wrapper.phaseInfo(), dtype=np.int64)
+
     def curriculum_stats(self):  # [DEBUG] Returns CommandCurriculum pass rates/sizes/limits as a dict.
         return self.wrapper.getCurriculumStats()  # [/DEBUG]
 
@@ -125,6 +131,13 @@ class RaisimGymVecEnv:
     def get_per_joint_stats(self):
         """Returns (torques, speeds) each shape (12,) in Nm and rad/s (absolute values)."""
         raw = np.array(self.wrapper.getPerJointStats(), dtype=np.float32)
+        return raw[:12], raw[12:]
+
+    def get_per_joint_stats_signed(self):
+        """Same as get_per_joint_stats(), but signed — needed to tell the driving quadrant
+        (torque/speed same sign, clipped by the hardware curve) apart from the braking/regen
+        quadrant (opposite sign, unclipped in this simplified motor model)."""
+        raw = np.array(self.wrapper.getPerJointStatsSigned(), dtype=np.float32)
         return raw[:12], raw[12:]
 
     def set_fixed_command(self, h, vx, vy):

@@ -44,6 +44,8 @@ class trainManager {
 
     control_dt_ = control_dt;
     simulation_dt_ = world->getTimeStep();
+    simulationPerControl_ = static_cast<int>(control_dt_ / simulation_dt_ + 1e-10);
+    realizedControlDt_ = control_dt_;
     groundHeight_ = 0.;
 
     gcDim_ = robot_->getGeneralizedCoordinateDim();
@@ -65,12 +67,15 @@ class trainManager {
                                    0.122173, 0.261799, -0.523599,   // LH: HAA=+7°, HFE=15°, KFE=-30°
                                   -0.122173, 0.261799, -0.523599;   // RH: HAA=-7°, HFE=15°, KFE=-30°
     // RSI pose for Flight-start episodes. HAA flared outward (test pose): LF/LH +7°, RF/RH -7°.
-    // HFE: LF/RF +25°, LH/RH +40°. KFE left at nominal (gc_init_'s -1.119672 rad, i.e. unchanged).
+    // HFE: nominal standing value (gc_init_'s 0.559836 rad, uniform across all 4 legs — 07-17,
+    // was 25°/40° front/hind asymmetric; user's hypothesis was that front/hind HFE asymmetry in
+    // this pose itself was contributing to the Land-collapse/single-leg-buckle pattern, not just a
+    // reward-shaping issue). KFE left at nominal (gc_init_'s -1.119672 rad, i.e. unchanged).
     gc_flight_ = gc_init_;
-    gc_flight_.tail(nJoints_) <<  0.122173, 0.436332, -1.119672,   // LF: HAA=+7°, HFE=+25°, KFE unchanged
-                                 -0.122173, 0.436332, -1.119672,   // RF: HAA=-7°, HFE=+25°, KFE unchanged
-                                  0.122173, 0.698132, -1.119672,   // LH: HAA=+7°, HFE=+40°, KFE unchanged
-                                 -0.122173, 0.698132, -1.119672;   // RH: HAA=-7°, HFE=+40°, KFE unchanged
+    gc_flight_.tail(nJoints_) <<  0.122173, 0.559836, -1.119672,   // LF: HAA=+7°, HFE=nominal, KFE unchanged
+                                 -0.122173, 0.559836, -1.119672,   // RF: HAA=-7°, HFE=nominal, KFE unchanged
+                                  0.122173, 0.559836, -1.119672,   // LH: HAA=+7°, HFE=nominal, KFE unchanged
+                                 -0.122173, 0.559836, -1.119672;   // RH: HAA=-7°, HFE=nominal, KFE unchanged
     // RSI pose for Land-start episodes — same as flight pose for this test.
     gc_land_ = gc_flight_;
     defaultPGain_.resize(gvDim_);
@@ -92,7 +97,7 @@ class trainManager {
     jointDGain_ = defaultDGain_;
 
     estDim_ = controller->getEstDim();
-    asymObsDim_ = 16;  // critic-only privileged obs: body lin vel(3) + body height(1) + foot GRF(12); actor never sees these
+    asymObsDim_ = 18;  // critic-only privileged obs: body lin vel(3) + body height(1) + foot GRF(12) + jump phase 2-bit Gray code(2); actor never sees these
     estTarget_.setZero(estDim_);
     asymObservation_.setZero(asymObsDim_);
 
@@ -148,6 +153,28 @@ class trainManager {
     }
     jumpMode_ = envFlags_.count("jump_mode") && envFlags_["jump_mode"];
 
+    // Bug 4, second attempt (07-21): getGeneralizedForce() unconditionally clamps to RaiSim's own
+    // URDF actuation limit (±90.86 Nm) before returning, with no way to ever read an unclamped
+    // value — so no scheme built on reading it back (subtracting out a previous correction, or even
+    // temporarily zeroing tauFF_ and reading "pure" PD) can be trusted once the true PD demand
+    // exceeds that limit, which happens routinely during aggressive push-off (confirmed via the
+    // per-joint signed CSV: driving-quadrant readings pinned exactly at 90.8558 across multiple
+    // joints/steps even after the zero-and-read fix). Real fix: stop relying on getGeneralizedForce()
+    // being trustworthy near the limit at all — raise RaiSim's own clamp to something no realistic
+    // PD demand will ever reach, so simulate_motor_specs's own motor::getSaturatedTorqueAtMotorSpeed()
+    // correction (flat 80 Nm / taper to 30 rad/s) is the sole real enforcement, exactly as intended.
+    //
+    // Decoupled from simulate_motor_specs (07-24): always applied now, value read from cfg, instead
+    // of hardcoded 1000 and gated on the MOR flag. This lets simulate_motor_specs be turned off (no
+    // MOR clip at all) while independently raising this limit — e.g. to 200 or 1000 — specifically to
+    // observe how far the *true*, unclipped PD demand actually exceeds the assumed ~90 Nm real
+    // hardware limit, without RaiSim's own default URDF clamp masking the true peak. Defaults to
+    // 1000.0 (this project's prior hardcoded value) if the key is missing, so old checkpoint
+    // cfg.yaml copies (debug.py/tester.py reload) don't RSFATAL on it.
+    double urdfActuationLimitNm = cfg["urdf_actuation_limit"].template As<double>(1000.0);
+    Eigen::VectorXd actuationLimit = Eigen::VectorXd::Constant(gvDim_, urdfActuationLimitNm);
+    robot_->setActuationLimits(actuationLimit, -actuationLimit);
+
     commandCurriculum_.init(cfg["command"]);
 
     terrainGenerator_ = terrainGenerator;
@@ -158,13 +185,19 @@ class trainManager {
     READ_YAML(double, jumpCommandDelayMax_, cfg["jump_command"]["delay_max"])
     READ_YAML(double, noJumpProb_, cfg["jump_command"]["no_jump_prob"])
 
-    // RSI start-phase ratio: [stand, push, flight, land] — normalized defensively in case it
-    // doesn't sum to exactly 1 in cfg. Read as a string + stringYamlToVector (same pattern as
-    // Curriculum.hpp), not native Yaml::Node sequence indexing — operator[](size_t) isn't actually
-    // available in this build's linked Yaml library despite compiling (undefined symbol at runtime).
+    // RSI start-phase ratio: [push, flight, land] — normalized defensively in case it doesn't sum to
+    // exactly 1 in cfg. Stand is no longer an RSI start phase (07-15): on real hardware there is no
+    // contact sensing, so the deployed system can't detect Flight->Land or run a Land->Stand recovery
+    // itself — the actual deployment plan is default-controller -> switch to jump policy -> immediate
+    // Push -> Flight -> Land -> switch back to default controller, then repeat from scratch for the
+    // next jump. There is never a Land->Stand transition executed by this policy in that plan, so
+    // training no longer needs to sample a Stand-start RSI episode at all. Read as a string +
+    // stringYamlToVector (same pattern as Curriculum.hpp), not native Yaml::Node sequence indexing —
+    // operator[](size_t) isn't actually available in this build's linked Yaml library despite
+    // compiling (undefined symbol at runtime).
     std::vector<double> phaseRatioVec = stringYamlToVector(cfg["rsi"]["phase_ratio"].As<std::string>());
-    RSFATAL_IF(phaseRatioVec.size() != 4, "rsi.phase_ratio must have exactly 4 entries [stand,push,flight,land]")
-    for (int p = 0; p < 4; ++p)
+    RSFATAL_IF(phaseRatioVec.size() != 3, "rsi.phase_ratio must have exactly 3 entries [push,flight,land] — stand is no longer an RSI start phase")
+    for (int p = 0; p < 3; ++p)
       phaseRatio_[p] = phaseRatioVec[p];
     phaseRatio_ /= phaseRatio_.sum();
 
@@ -228,14 +261,23 @@ class trainManager {
     lastPerJointStats_     = getPerJointStats();
     lastContactDebugInfo_  = getContactDebugInfo();
 
-    // Only Stand-start (startPhase_==0) episodes exercise the full Stand->Push->Flight->Land cycle
-    // under the policy's own control end-to-end; Push/Flight/Land-start RSI episodes get a free
-    // head start (injected crouch/takeoff velocity/already-airborne pose) that would inflate the
-    // apparent success/quality rate without the policy having actually produced that height itself.
-    // startPhase_ here still holds the value for the episode that just ended — it isn't reassigned
-    // for the next episode until further down.
-    if (jumpDoneReason_ != 0 && !noJumpEpisode_ && startPhase_ == 0)
+    // Only Push-start episodes that began from the standing pose (gc_init_, not gc_push_) exercise
+    // the full Push->Flight->Land cycle under the policy's own control end-to-end, starting from a
+    // pose the policy had to crouch out of itself; Push-from-crouch/Flight/Land-start RSI episodes
+    // get a free head start (already crouched / injected takeoff velocity / already-airborne pose)
+    // that would inflate the apparent success/quality rate without the policy having actually
+    // produced that height itself. (07-15: there is no Stand-start RSI anymore, so this gate moved
+    // from startPhase_==0 to this narrower Push-from-stand-pose condition — see create()'s RSI
+    // comment for why Stand-start was dropped.) startPhase_/pushStartFromStandPose_ here still hold
+    // the values for the episode that just ended — they aren't reassigned for the next episode until
+    // further down.
+    if (jumpDoneReason_ != 0 && !noJumpEpisode_ && startPhase_ == 1 && pushStartFromStandPose_)
       commandCurriculum_.recordEpisodeDone(jumpDoneReason_ == 1, maxBodyHeightAchieved_);
+    // Land-discovery curriculum (07-20): tracked against Flight-start episodes specifically, a
+    // separate population from the push-height gate above — see commandCurriculum.hpp's
+    // recordFlightEpisodeDone()/advanceTakeoffVz().
+    if (jumpDoneReason_ != 0 && startPhase_ == 2)
+      commandCurriculum_.recordFlightEpisodeDone(jumpDoneReason_ == 1);
 
     airTime_.setZero();
     stanceTime_.setZero();
@@ -245,16 +287,28 @@ class trainManager {
     commandCurriculum_.sampleCommand(gen_);
     kMaxHeight_ = commandCurriculum_.getHCmd();
 
-    // RSI: sample which phase this episode starts in, from the configured ratio
-    // [stand, push, flight, land] (phaseRatio_). jumpPhase_ is set directly here, bypassing
-    // enterPhase() — so any phase-entry side effect enterPhase() would normally apply (jump
-    // command delay, maxBodyHeightAchieved_, landStartPos_) is replicated below instead.
-    {
+    // RSI: sample which phase this episode starts in, from the configured ratio [push, flight, land]
+    // (phaseRatio_) — never Stand (07-15; see create()'s RSI comment for why). jumpPhase_ is set
+    // directly here, bypassing enterPhase() — so any phase-entry side effect enterPhase() would
+    // normally apply (jump command delay, maxBodyHeightAchieved_) is replicated below
+    // instead.
+    //
+    // Once CommandCurriculum's lim_h has advanced past 0 at least once, RSI is fixed to Push-from-
+    // standing-pose only (mentor feedback, 07-10, adapted 07-15 for the no-Stand-start redesign):
+    // lim_h only advances from a passing eval that specifically requires a genuine Push-from-stand-
+    // pose cycle (see recordEpisodeDone()'s startPhase_==1 && pushStartFromStandPose_ gate), so the
+    // other RSI starts (Push-from-crouch, Flight, Land) have already done their job of bootstrapping
+    // discovery by that point. lim_h_ is inline static (shared across envs) and monotonically
+    // non-decreasing, so this is a one-way switch, not a per-step check.
+    bool forcePushFromStand = commandCurriculum_.getLimH() > 0.0;
+    if (forcePushFromStand) {
+      startPhase_ = 1;
+    } else {
       double u = uniformSampler(0.0, 1.0);
       double cum = 0.0;
       startPhase_ = 3;
-      for (int p = 0; p < 4; ++p) {
-        cum += phaseRatio_[p];
+      for (int p = 1; p < 4; ++p) {
+        cum += phaseRatio_[p - 1];
         if (u < cum) { startPhase_ = p; break; }
       }
     }
@@ -263,36 +317,49 @@ class trainManager {
     episodeTimer_                = 0.0;
     flightPersistDuration_       = 0.0;
     maxBodyHeightAchieved_       = 0.0;
-    prevBodyLinVelZ_             = 0.0;
+    prevWorldVz_                 = 0.0;
     landingStableDuration_       = 0.0;
     episodeSucceeded_            = false;
     flightTooShortFail_          = false;
     jumpDoneReason_              = 0;
+    pushStartFromStandPose_      = false;  // only meaningful when startPhase_==1; set below in that branch
+    descendingFlightStart_       = false;  // retired 07-20 — never set true anymore, see its declaration comment
 
-    // Stand is reached in exactly two ways: startPhase_==0 (RSI-Stand-start, sets jumpCommandDelay_ below)
-    // and startPhase_==3 (Land-start, whose success milestone IS the eventual Stand->Push jump command,
-    // set later in enterPhase() when the Land->Stand transition fires). Sample once here so both paths
-    // share the same per-episode draw — otherwise the policy can always predict a jump follows every
-    // Stand entry and starts pre-loading a crouch while nominally standing.
-    noJumpEpisode_ = (startPhase_ == 0 || startPhase_ == 3) && (uniformSampler(0.0, 1.0) < noJumpProb_);
+    // Land-start (startPhase_==3) episodes' success milestone is simply reaching Stand (07-15 — see
+    // create()'s RSI comment: there is no Land->Stand->Push cycle in the deployment plan, so no
+    // subsequent jump command is needed for success anymore, just the landing itself). jumpCommandDelay_
+    // is still sampled here as an enterPhase(0)-equivalent side effect for consistency, even though the
+    // episode terminates on success before it could ever elapse.
+    noJumpEpisode_ = (startPhase_ == 3) && (uniformSampler(0.0, 1.0) < noJumpProb_);
 
     gv_ = gv_init_;  // default: at rest — overridden below for Flight/Land RSI starts
-    if (startPhase_ == 0) {          // Stand
-      gc_ = gc_init_;
-      jumpCommandDelay_ = noJumpEpisode_ ? (max_time_ + 1.0)   // never reached within the episode
-                                         : uniformSampler(jumpCommandDelayMin_, jumpCommandDelayMax_);  // enterPhase(0) side effect
-    } else if (startPhase_ == 1) {   // Push
-      // Full crouch pose for every Push-start RSI episode (gc_push_'s fixed crouch: HFE 55deg,
-      // KFE -2*HFE, HAA +-7deg flare) — reverted from the continuous 70/30 crouch-depth sampling.
-      gc_ = gc_push_;
+    if (startPhase_ == 1) {   // Push
+      // Push-start RSI pose mix: kPushStandFrac_ begin from standing (gc_init_) — so the policy must
+      // initiate its own crouch — and the rest from the full crouch (gc_push_'s fixed pose: HFE 55deg,
+      // KFE -2*HFE, HAA +-7deg flare) to directly practice the push-off itself. Standing-start was
+      // reintroduced 07-14 — crouch discovery wasn't happening because it could only be learned after
+      // standing had already been mastered; mixing in standing-start Push episodes lets crouch-initiation
+      // be practiced without waiting on that. pushStartFromStandPose_ records whether this episode got
+      // the standing pose specifically — CommandCurriculum recording above keys off it. Once
+      // forcePushFromStand kicks in (lim_h has advanced), standing pose is unconditional — no more
+      // crouch-pose Push starts at that point, matching the earlier Push-from-crouch/Flight/Land RSI
+      // having already served its bootstrapping purpose. (The gc_pushShallow_ partial-crouch option
+      // was retired 07-15 — no longer needed once the gv_[2]>0 Push->Flight condition removal fixed
+      // the free-fall exploit it was meant to help avoid.)
+      pushStartFromStandPose_ = forcePushFromStand || (uniformSampler(0.0, 1.0) < kPushStandFrac_);
+      gc_ = pushStartFromStandPose_ ? gc_init_ : gc_push_;
       pushMinHeight_ = 10.0;
     } else if (startPhase_ == 2) {   // Flight
+      // Land-discovery curriculum (07-20), replacing the old 07-17 50/50 ascending-takeoff/
+      // descending-mid-flight split: every Flight-start episode now begins at takeoff, with the
+      // vertical launch speed itself under curriculum (CommandCurriculum::takeoffVz_) instead of
+      // being tied to kMaxHeight_. Starts at v_takeoff_start_ (barely-leaves-the-ground jumps, easy
+      // landings) and advances by advance_vz_ once land_rate — the success rate of Flight-start
+      // episodes specifically, see recordFlightEpisodeDone() above — clears quality_rate_. Only
+      // active before lim_h_ starts advancing; forcePushFromStand above means startPhase_ is never
+      // 2 again once it does, so the curriculum is naturally frozen from that point on.
       gc_ = gc_takeoff_;
-      // Takeoff velocity (m/s) sampled uniformly between 1.5 and the ballistic velocity that would
-      // exactly reach kMaxHeight_: v_max = sqrt(2g(h_cmd - 0.57)), 0.57m being the assumed body height
-      // at the moment of takeoff. Upper bound guarantees at most kMaxHeight_ is reached; the lower
-      // bound exposes shorter, gentler landings too instead of always coasting all the way up.
-      gv_[2] = uniformSampler(1.5, std::sqrt(std::max(0.0, (kMaxHeight_ - 0.57) * 2.0 * 9.81)));
+      gv_[2] = commandCurriculum_.getTakeoffVz();
     } else {                         // Land
       gc_ = gc_flight_;
       // gv_ left at gv_init_ (zero) — Land-start episodes are meant to teach land->stand recovery
@@ -422,16 +489,16 @@ class trainManager {
     }
 
     /// adjust robot z position
-    placeAboveGround(heightMap);
+    placeAboveGround(heightMap, !descendingFlightStart_);
     groundHeight_ = heightMap ? heightMap->getHeight(gc_[0], gc_[1]) : 0.0;
 
     // RSI phase-entry bookkeeping that enterPhase() would normally set — done here (post-placement)
     // rather than above, since it must reflect the final placed height/position, not the pre-shift pose.
     if (startPhase_ == 2) maxBodyHeightAchieved_ = gc_(2);  // Flight: track from the injected height
-    if (startPhase_ == 3) landStartPos_          = gc_.head(2);  // Land: drift measured from here
     prevBodyHeight_ = gc_[2];  // must be post-placement too — placeAboveGround() shifts gc_[2] by an
                                 // arbitrary foot-penetration offset; capturing it before that shift
                                 // made ph1_push_crouch see a large, spurious first-step height delta
+    phaseStartPos_  = gc_.head(2);  // basic_drift's reference point for this episode's starting phase
 
     /// joint gain randomization
     if (envFlags_["joint_gain_rand"]) {
@@ -465,16 +532,20 @@ class trainManager {
     }
 
     if (envFlags_["base_inertia_rand"]) {
-      double mass = defaultTorso_.mass + (-0.5 + 1.0 * uniDist_(gen_));
-      raisim::Vec<3> com = {defaultTorso_.com[0] + (-0.05 + 0.1 * uniDist_(gen_)),
-                            defaultTorso_.com[1] + (-0.05 + 0.1 * uniDist_(gen_)),
-                            defaultTorso_.com[2] + (-0.05 + 0.1 * uniDist_(gen_))};
+      // mass/com/axis-tilt ranges are symmetric about the nominal (uniDist_ ~ U(-1,1), so
+      // `a * uniDist_(gen_)` alone already spans U(-a,+a)) — previously written as
+      // `-a + 2a*uniDist_(gen_)`, an idiom for mapping a U(0,1) source onto U(-a,+a), which against
+      // this project's actual U(-1,1) uniDist_ instead produced a skewed U(-3a,+a).
+      double mass = defaultTorso_.mass + 0.5 * uniDist_(gen_);
+      raisim::Vec<3> com = {defaultTorso_.com[0] + 0.05 * uniDist_(gen_),
+                            defaultTorso_.com[1] + 0.05 * uniDist_(gen_),
+                            defaultTorso_.com[2] + 0.05 * uniDist_(gen_)};
       Eigen::Vector3d principalInertial = {defaultTorso_.principalInertia[0] * (1 + uniDist_(gen_)),
                                            defaultTorso_.principalInertia[1] * (1 + uniDist_(gen_)),
                                            defaultTorso_.principalInertia[2] * (1 + uniDist_(gen_))};
-      raisim::Vec<3> principalAxisRPY = {(-5 + uniDist_(gen_) * 10.0) / 360 * M_PI,
-                                         (-5 + uniDist_(gen_) * 10.0) / 360 * M_PI,
-                                         (-5 + uniDist_(gen_) * 10.0) / 360 * M_PI};
+      raisim::Vec<3> principalAxisRPY = {5.0 * uniDist_(gen_) / 360 * M_PI,
+                                         5.0 * uniDist_(gen_) / 360 * M_PI,
+                                         5.0 * uniDist_(gen_) / 360 * M_PI};
       raisim::Mat<3, 3> tiltRot;
       raisim::rpyToRotMat_extrinsic(principalAxisRPY, tiltRot);
       raisim::Mat<3, 3> principalAxis = tiltRot * defaultTorso_.principalAxis;
@@ -501,7 +572,10 @@ class trainManager {
     return true;
   }
 
-  void placeAboveGround(raisim::HeightMap *heightMap=nullptr) {
+  // adjustHeight=false still refreshes footPosCur_ (used elsewhere) but leaves gc_[2] alone — for RSI
+  // poses that are deliberately airborne (e.g. the descending mid-flight start), where snapping the
+  // body down to rest the nearest foot on the ground would silently discard the requested height.
+  void placeAboveGround(raisim::HeightMap *heightMap=nullptr, bool adjustHeight=true) {
 
     gc_ = robot_->getGeneralizedCoordinate().e();
 
@@ -516,8 +590,10 @@ class trainManager {
       delta = groundLevel - footPosCur_[i](2) + footCollisionShape_[i][0];
       shift = shift > delta ? shift : delta;
     }
-    gc_[2] += shift;
-    robot_->setGeneralizedCoordinate(gc_);
+    if (adjustHeight) {
+      gc_[2] += shift;
+      robot_->setGeneralizedCoordinate(gc_);
+    }
   }
 
   Eigen::Vector3f reset_cmd() {
@@ -559,7 +635,14 @@ class trainManager {
   }
 
   double randomizeSimulationDt() {
-    return envFlags_["simulation_dt_rand"] ? simulation_dt_ + curriculums_->operator[]("near_zero_start") * simDtUniDist_(gen_) : simulation_dt_;
+    double dt = envFlags_["simulation_dt_rand"]
+        ? simulation_dt_ + curriculums_->operator[]("near_zero_start") * simDtUniDist_(gen_)
+        : simulation_dt_;
+    // Substep count is fixed (simulationPerControl_), so this dt determines how much real sim
+    // time the upcoming control step actually covers — cache it for finite-difference rewards
+    // that need true elapsed time rather than the fixed nominal control_dt_ (see realizedControlDt_).
+    realizedControlDt_ = dt * simulationPerControl_;
+    return dt;
   }
 
   int randomizeActionDelay() {
@@ -570,13 +653,31 @@ class trainManager {
     torqueFeedForward_.setZero();
 
     if (envFlags_["simulate_motor_specs"]) {
-      gf_ = robot_->getGeneralizedForce().e();
+      // Bug 4's first fix (manually reconstructing pdOnly = Kp*posErr - Kd*gv + Kd*uref from our own
+      // tracked state) turned out to still be wrong — re-verified against the per-joint CSV on a
+      // fresh run: violations persisted, now growing smoothly with speed (~2 Nm at 9.8 rad/s to
+      // ~5.5 Nm at 20.0 rad/s, still within the flat ceiling the whole time). RaiSim's own doc calls
+      // this PD controller "implicit" (continuous, linear model) — almost certainly using something
+      // more sophisticated than a naive explicit -Kd*gv damping term (e.g. solved against an
+      // implicit next-step velocity, standard for stability at these gains), which a hand-reconstruction
+      // doesn't replicate, especially once velocity is changing fast — exactly the push-off regime
+      // where this was failing.
+      //
+      // More robust fix: don't reconstruct RaiSim's PD term at all — ask it directly, by temporarily
+      // zeroing the feedforward and reading back exactly what its own (possibly-implicit) formula
+      // produces. This is correct by construction regardless of the internal formula, and even the
+      // one edge case where this read could itself hit the URDF clamp (pure PD demand somehow
+      // exceeding ±90.86 Nm) is harmless here: our own ceiling never exceeds 80 Nm, so a reading
+      // saturated at 90.86 still correctly resolves to our intended target either way.
+      robot_->setGeneralizedForce(Eigen::VectorXd::Zero(gvDim_));
+      Eigen::VectorXd pdOnlyVec = robot_->getGeneralizedForce().e();  // = 0 + PD(state), RaiSim's own
       gv_ = robot_->getGeneralizedVelocity().e();
 
       saturationFeedForward_.setZero();
       for (int i = 0; i < nJoints_; i++) {
-        saturationFeedForward_[i+6] =
-            motor::getSaturatedTorqueAtMotorSpeed(gf_[i+6], gv_[i+6]) - gf_[i+6];
+        double pdOnly = pdOnlyVec[i+6];
+        double target = motor::getSaturatedTorqueAtMotorSpeed(pdOnly, gv_[i+6]);
+        saturationFeedForward_[i+6] = target - pdOnly;
       }
       torqueFeedForward_ += saturationFeedForward_;
     }
@@ -586,6 +687,14 @@ class trainManager {
     }
 
     robot_->setGeneralizedForce(torqueFeedForward_);
+    // Re-read immediately: posErr_/gv_ inside RaiSim's implicit PD haven't moved since tauFF_ was
+    // just set above, so this is the one point where getGeneralizedForce() exactly equals what
+    // integrate() is about to apply. Stored in gf_ for downstream torque reporting/reward reads
+    // (getJointStats(), basic_joint_torqueSpeed, ph1_push_torque_imbalance_*) to consume instead of
+    // calling getGeneralizedForce() again later — by then integrate() has moved posErr_/gv_ forward
+    // while tauFF_ stays fixed, so a fresh call reflects a stale correction against a new state and
+    // can read above the ceiling that was actually enforced (07-20 diagnosis).
+    gf_ = robot_->getGeneralizedForce().e();
   }
 
   void beforeStep(raisim::World *world) {
@@ -733,7 +842,6 @@ class trainManager {
 
     /// jump mode phase update
     if (jumpMode_) updateJumpPhase();
-    prevBodyLinVelZ_ = bodyLinearVel_[2];
   }
 
   void updateReward() {
@@ -745,16 +853,76 @@ class trainManager {
       /// locomotion rewards not recorded in jump mode (start at 0; never set nonzero)
       // rewards_->record("air_time",          0.f);
       /// universal regularizers
-      { // Exponential torque risk: max over 12 joints; raw=1.0 at 60 Nm, raw=10.0 at 80 Nm; clipped at 15 (~83 Nm)
-        constexpr double torque_scale = 35.265, torque_alpha = 0.05855;
-        double tau_max = robot_->getGeneralizedForce().e().tail(nJoints_).cwiseAbs().maxCoeff();
-        rewards_->record("basic_joint_torque", std::min(15.0, torque_alpha * (std::exp((tau_max * tau_max) / (torque_scale * torque_scale)) - 1.0))); }
-      { // Exponential velocity risk: max over 12 joints; raw=1.0 at 20 rad/s, raw=0.336 at 16 rad/s; clipped at 15 (~28.5 rad/s)
-        constexpr double vel_scale = 12.2, vel_alpha = 0.0730;
-        double qd_max = gv_.tail(nJoints_).cwiseAbs().maxCoeff();
-        rewards_->record("basic_joint_speed", std::min(15.0, vel_alpha * (std::exp((qd_max * qd_max) / (vel_scale * vel_scale)) - 1.0)));
+      // basic_joint_torque / basic_joint_speed superseded back to basic_joint_torqueSpeed (07-23,
+      // re-reverting the brief 07-23 rollback). Commented out, not deleted — kept as a simpler
+      // reference to restore/compare against.
+      // { // Exponential torque risk: max over 12 joints; raw=1.0 at 60 Nm, raw=10.0 at 80 Nm; clipped at 15 (~83 Nm)
+      //   constexpr double torque_scale = 35.265, torque_alpha = 0.05855;
+      //   double tau_max = gf_.tail(nJoints_).cwiseAbs().maxCoeff();
+      //   rewards_->record("basic_joint_torque", std::min(15.0, torque_alpha * (std::exp((tau_max * tau_max) / (torque_scale * torque_scale)) - 1.0))); }
+      // { // Exponential velocity risk: max over 12 joints; raw=1.0 at 20 rad/s, raw=0.336 at 16 rad/s; clipped at 15 (~28.5 rad/s)
+      //   constexpr double vel_scale = 12.2, vel_alpha = 0.0730;
+      //   double qd_max = gv_.tail(nJoints_).cwiseAbs().maxCoeff();
+      //   rewards_->record("basic_joint_speed", std::min(15.0, vel_alpha * (std::exp((qd_max * qd_max) / (vel_scale * vel_scale)) - 1.0)));
+      // }
+      { // Combined torque+speed hardware-limit risk (07-20; braking/regen quadrants widened 07-23
+        // to match robotParameter.hpp's motor::getUpperTorqueBoundAtSpeed() — the exact same curve
+        // the physics clip in simulate() uses, so the reward and the actually-applied torque limit
+        // always agree, including in quadrants II/IV (previously left completely unclipped there).
+        //
+        // Driving direction (torque and speed share a sign, or speed is ~0): unchanged from 07-20 —
+        // the achievable ceiling shrinks from the full 80 Nm down to 0 as |speed| goes 20->30 rad/s;
+        // torque is rescaled by 80/ceiling, so e.g. 40 Nm at 25 rad/s (half the headroom left) scores
+        // the same as 80 Nm at low speed (raw=10).
+        //
+        // Braking direction (opposite signs): a deadband — the torque magnitude already forced by
+        // the widened MOR, i.e. max(0, -getUpperTorqueBoundAtSpeed(|speed|)) — grows from 0 to 80 Nm
+        // as |speed| goes 30->40 rad/s. Only torque *beyond* that deadband counts as effort, rescaled
+        // the same way onto the 0-80 effective scale. Two direct consequences, both by construction:
+        // torque sitting exactly at the deadband (the least effort achievable at that speed, e.g.
+        // -40 Nm at 35 rad/s) scores raw=0; the absolute peak (e.g. -80 Nm at any speed where braking
+        // is still possible at all) always scores raw=10, since the deadband cancels out of the ratio
+        // identically regardless of its value. Once the deadband reaches 80 (|speed|>=40 rad/s, where
+        // the MOR forces torque to exactly ±80 with no remaining choice), raw is fixed at 10 directly
+        // rather than dividing by a headroom of 0 — the same risk level as reaching the peak the
+        // ordinary way, not a worse-than-normal violation.
+        //
+        // Same exponential shape/scale/alpha as before (raw=1.0 at effective 60 Nm, raw=10.0 at
+        // effective 80 Nm); max over 12 joints, clipped at 15.
+        constexpr double torque_scale = 35.265, torque_alpha = 0.05855, kPeakTorque = 80.0;
+        // gf_/gv_ signed (not cwiseAbs()) — need the sign to tell driving from braking per joint.
+        const Eigen::VectorXd& torque = gf_.tail(nJoints_);
+        const Eigen::VectorXd& speed  = gv_.tail(nJoints_);
+        double raw_ts = 0.0;
+        for (int i = 0; i < nJoints_; ++i) {
+          double tau = torque[i];
+          double spd = speed[i];
+          double tauAbs = std::abs(tau);
+          bool driving = (tau * spd) >= 0.0;
+          double raw_i;
+          if (driving) {
+            double ceiling = std::max(0.0, motor::getUpperTorqueBoundAtSpeed(std::abs(spd)));
+            if (ceiling < 1e-3) {
+              raw_i = tauAbs > 1e-6 ? 15.0 : 0.0;
+            } else {
+              double tauEff = tauAbs * kPeakTorque / ceiling;
+              raw_i = torque_alpha * (std::exp((tauEff * tauEff) / (torque_scale * torque_scale)) - 1.0);
+            }
+          } else {
+            double deadband = std::max(0.0, -motor::getUpperTorqueBoundAtSpeed(std::abs(spd)));
+            double headroom = kPeakTorque - deadband;
+            if (headroom < 1e-3) {
+              raw_i = 10.0;
+            } else {
+              double tauEff = std::max(0.0, tauAbs - deadband) * kPeakTorque / headroom;
+              raw_i = torque_alpha * (std::exp((tauEff * tauEff) / (torque_scale * torque_scale)) - 1.0);
+            }
+          }
+          raw_ts = std::max(raw_ts, raw_i);
+        }
+        rewards_->record("basic_joint_torqueSpeed", std::min(15.0, raw_ts));
       }
-      rewards_->record("basic_smoothness",  std::min(15.0, (pTargetSequence_[0] - pTargetSequence_[1]).squaredNorm()));
+      rewards_->record("basic_smoothness",  std::min(10.0, (pTargetSequence_[0] - pTargetSequence_[1]).squaredNorm()));
       { // basic_haa_pos / basic_hfe_pos / basic_kfe_pos: per-joint-type deviation from the phase's target
         // pose (stand->gc_init_, push->gc_push_, flight->gc_flight_, land->gc_land_), mean over 4 legs,
         // measured against the phase target in every phase including Push (the old Push-phase dead
@@ -763,11 +931,18 @@ class trainManager {
         // learning to slowly crouch/pre-load a jump during Stand, since it can predict the jump command is
         // coming soon — the strict-standing requirement needs a much tighter tolerance in Stand specifically.
         // Flight phase gets a 5x weight to more strongly discourage bad-posture ascents (e.g. HAA tucking).
+        // Land phase weight reverted 3x->1x (07-16): the 07-15 3x bump coincided with a run (6-frame
+        // history window) that never discovered Land within 15000 iters, with basic_kfe_pos showing high
+        // std and a much-larger-than-expected mean (-2.4) in Land — suspected the tighter penalty was
+        // punishing the brief, noisy touchdown-then-fall transition too harshly before the policy had a
+        // stable landing posture to converge toward. Reverting to isolate whether this weight was the cause.
         const Eigen::VectorXd& gc_target = (jumpPhase_ == 0) ? gc_init_
                                           : (jumpPhase_ == 1) ? gc_push_
                                           : (jumpPhase_ == 2) ? gc_flight_
                                           : gc_land_;
-        const double phaseWeight = (jumpPhase_ == 0) ? 10.0 : (jumpPhase_ == 2) ? 5.0 : 1.0;
+        const double phaseWeight = (jumpPhase_ == 0) ? 10.0
+                                  : (jumpPhase_ == 2) ? 5.0
+                                  : 1.0;
 
         double haaScore = 0.0, hfeScore = 0.0, kfeScore = 0.0;
         for (int i = 0; i < 4; ++i) {
@@ -790,6 +965,19 @@ class trainManager {
       // block): [0]=roll rate, [1]=pitch rate, [2]=yaw rate. raw = |roll_rate| + |pitch_rate|, so
       // 1 rad/s of roll alone (or pitch alone) gives raw=1.0.
       rewards_->record("basic_roll_pitch", std::abs(bodyAngularVel_[0]) + std::abs(bodyAngularVel_[1]));
+      // Horizontal drift from the position at entry into the current phase — phase-generic
+      // successor to the old Land-only ph3_land_position (removed 07-16), active every phase via
+      // phaseStartPos_ (set in enterPhase()/forceJumpPhase()/reset_env()'s RSI bookkeeping).
+      // Quadratic, unbounded: raw = dx^2+dy^2 (m^2).
+      double driftDx = gc_[0] - phaseStartPos_[0];
+      double driftDy = gc_[1] - phaseStartPos_[1];
+      rewards_->record("basic_drift", driftDx*driftDx + driftDy*driftDy);
+      // Foot slip: mean squared horizontal foot velocity, summed over currently-contacting feet,
+      // averaged across this control step's substeps (footSlippage_ already accumulated in
+      // accumulateSim()/afterStep() — was tracked but never fed a reward term in jump mode).
+      // Active every phase; directly targets sliding/skidding contact (e.g. HAA-flare-and-slide
+      // exploits at Push/Land touchdown), rather than relying on posture-deviation proxies for it.
+      rewards_->record("basic_foot_slip", footSlippage_);
       /// phase-specific jump rewards
       updateJumpReward();
       return;
@@ -819,20 +1007,20 @@ class trainManager {
     return rewards_->sum();
   }
 
-  // state: 44-dim [phase(2), orientation(3), ang_vel(3), joints(12), jvel(12), prev_action(12)]
+  // state: 42-dim [orientation(3), ang_vel(3), joints(12), jvel(12), prev_action(12)] — jump phase
+  // removed from this vector (07-14; it's now critic-only, see updateAsymObservation()).
   // (this is the per-step snapshot pushed into raibotController's history ring buffer — noise is
   // applied once here, at acquisition time, so every later replay of this frame sees the same value.)
   Eigen::VectorXd randomizeState(Eigen::VectorXd state) {
     if (envFlags_["observation_rand"]) {
       for (int i = 0; i < state.size(); ++i) {
-        if (i < 2)  continue;                                                                                // phase (no noise)
-        if (i < 5)  { state[i] += 0.03 * curriculums_->operator[]("noise") * normDist_(gen_); continue; }  // orientation
-        if (i < 8)  { state[i] += 0.2  * curriculums_->operator[]("noise") * normDist_(gen_); continue; }  // angular vel
-        if (i < 20) { state[i] += 0.05 * curriculums_->operator[]("noise") * normDist_(gen_); continue; }  // joint angles
-        if (i < 32) { state[i] += 0.5  * curriculums_->operator[]("noise") * normDist_(gen_); continue; }  // joint velocities
-        // i >= 32: previous action (no noise)
+        if (i < 3)  { state[i] += 0.03 * curriculums_->operator[]("noise") * normDist_(gen_); continue; }  // orientation
+        if (i < 6)  { state[i] += 0.2  * curriculums_->operator[]("noise") * normDist_(gen_); continue; }  // angular vel
+        if (i < 18) { state[i] += 0.05 * curriculums_->operator[]("noise") * normDist_(gen_); continue; }  // joint angles
+        if (i < 30) { state[i] += 0.5  * curriculums_->operator[]("noise") * normDist_(gen_); continue; }  // joint velocities
+        // i >= 30: previous action (no noise)
       }
-      state.segment(2, 3) /= state.segment(2, 3).norm();
+      state.segment(0, 3) /= state.segment(0, 3).norm();
     }
     return state;
   }
@@ -879,10 +1067,21 @@ class trainManager {
     /// privileged obs (critic-only, non-stacked, current frame): body lin vel, world frame (3) — gv_(0:3)
     /// directly, matching ph2_flight_vel's vx_err/vy_err (command_ vs gv_[0]/gv_[1] in world frame) and
     /// ph1_push_vert_vel_aligned/ph2_flight_vel's vz (gv_[2]), rather than bodyLinearVel_'s rotated frame
-    /// + body height above ground (1) + foot GRF body frame 3D×4 feet (12) = 16
+    /// + body height above ground (1) + foot GRF body frame 3D×4 feet (12) + jump phase, 2-bit Gray
+    /// code (2) = 18. Jump phase moved here from the actor's stacked history (07-14, per mentor
+    /// feedback 07-10) — real hardware has no ground-truth phase signal, so the actor shouldn't
+    /// condition on one, but the critic (value function only, not deployed) can still use it as a
+    /// privileged shaping signal. Both bits live here now (07-15, reverted from the brief attempt to
+    /// give the actor a "jump command active" bit derived from Push/Flight — Raibo2 has no contact
+    /// sensing, so that bit's 1->0 transition at Flight->Land would have required detecting touchdown,
+    /// which is exactly the kind of phase-inference problem we're trying to avoid handing the actor).
+    /// 00=Stand, 01=Push, 11=Flight, 10=Land.
+    double phaseBit1 = (jumpPhase_ == 2 || jumpPhase_ == 3) ? 1.0 : 0.0;  // 0=pre-takeoff, 1=post-takeoff
+    double phaseBit0 = (jumpPhase_ == 1 || jumpPhase_ == 2) ? 1.0 : 0.0;  // 0=steady state, 1=active transition
     asymObservation_ << gv_(0), gv_(1), gv_(2),
         gc_[2] - groundHeight_,
-        footGRF_.col(0), footGRF_.col(1), footGRF_.col(2), footGRF_.col(3);
+        footGRF_.col(0), footGRF_.col(1), footGRF_.col(2), footGRF_.col(3),
+        phaseBit1, phaseBit0;
   }
 
   bool isTerminalState(float &terminalReward, raisim::HeightMap *heightMap=nullptr) {
@@ -926,9 +1125,13 @@ class trainManager {
 
     // Body-height floor: crouching this low risks shank/body ground contact on real hardware —
     // targets the ~2cm-crouch exploit. Applies in every phase, not just Push: a landing impact that
-    // compresses this low is just as unsafe as an exploited deep crouch. 0.2m is calibrated against
-    // this project's own prior finding that 0.22m is where the shank stops touching the ground; the
-    // nominal Push RSI pose (gc_push_) sits around 0.3m, comfortably above this floor.
+    // compresses this low is just as unsafe as an exploited deep crouch. 0.2m is an arbitrary round
+    // number, not a derived or fixed physical criterion — it was picked to sit just under the ~0.22m
+    // minimum crouch height observed in one past run (see claude/summary.md), which is itself a
+    // one-off result, not a validated shank-contact boundary. The nominal Push RSI pose (gc_push_)
+    // sits around 0.3m, above this floor. (Restored 07-13 — was briefly replaced by the continuous
+    // `basic_body_height` penalty to test whether the hard cutoff itself was the problem; restoring
+    // here to isolate whether the torque-imbalance penalties, zeroed this run, were the real cause.)
     if (jumpMode_ && (gc_[2] - groundHeight_) < kCrouchHeightFloor_) {
       terminalReward  = static_cast<float>(terminalRewardCoeff_);
       jumpDoneReason_ = 5;
@@ -940,6 +1143,17 @@ class trainManager {
     if (jumpMode_ && jumpPhase_ == 1 && phaseTimer_ > kPushPhaseTimeout_) {
       terminalReward  = static_cast<float>(terminalRewardCoeff_);
       jumpDoneReason_ = 6;
+      return true;
+    }
+
+    // Land-phase timeout: closes off a land-phase oscillation local optimum — the robot bounces up
+    // and down in Land without ever accumulating landingStableDuration_'s 0.5s of continuous all-feet
+    // contact, but also never trips the fall/flip/crouch-floor terminals, so the episode just ran out
+    // the full episode timeout (max_time_) instead of ending promptly. A real stable landing settles
+    // well under this (the 0.5s stabilization requirement itself is a third of it).
+    if (jumpMode_ && jumpPhase_ == 3 && phaseTimer_ > kLandPhaseTimeout_) {
+      terminalReward  = static_cast<float>(terminalRewardCoeff_);
+      jumpDoneReason_ = 8;
       return true;
     }
 
@@ -1069,6 +1283,20 @@ class trainManager {
     return out;
   }
 
+  // [DEBUG 07-21] Signed variant of getPerJointStats() — needed to tell the driving quadrant
+  // (torque/speed same sign, clipped by motor::getSaturatedTorqueAtMotorSpeed to 80/taper) apart
+  // from the braking/regen quadrant (opposite sign, unclipped in this simplified motor model, only
+  // bounded by the separate URDF hard limit ~90.86 Nm) — the abs()-only getPerJointStats() above
+  // can't distinguish these, which is exactly the question behind the torque clustering investigation.
+  std::vector<double> getPerJointStatsSigned() const {
+    std::vector<double> out(2 * nJoints_);
+    for (int i = 0; i < nJoints_; ++i) {
+      out[i]           = gf_[i + 6];
+      out[nJoints_ + i] = gv_[i + 6];
+    }
+    return out;
+  }
+
   void setFixedCommand(double h, double vx, double vy) {
     commandCurriculum_.setFixedCommand(h, vx, vy);
   }
@@ -1093,7 +1321,7 @@ class trainManager {
   // Force jumpPhase_ directly, bypassing enterPhase()'s cyclic-adjacency legality check — lets a
   // human operator jump straight to any phase mid-episode to probe it in isolation. Mirrors the
   // phase-entry side effects enterPhase() applies for phases that need them (maxBodyHeightAchieved_
-  // for Flight, landStartPos_ for Land, a fresh jumpCommandDelay_ for Stand); episodeSucceeded_ /
+  // for Flight, a fresh jumpCommandDelay_ for Stand); episodeSucceeded_ /
   // jumpDoneReason_ bookkeeping is intentionally skipped since the success terminal is disabled
   // whenever this is used.
   void forceJumpPhase(int phase) {
@@ -1101,21 +1329,26 @@ class trainManager {
     phaseTimer_            = 0.0;
     flightPersistDuration_ = 0.0;
     landingStableDuration_ = 0.0;
+    phaseStartPos_         = gc_.head(2);
     if (phase == 0) jumpCommandDelay_      = uniformSampler(jumpCommandDelayMin_, jumpCommandDelayMax_);
     if (phase == 1) pushMinHeight_ = 10.0;
     if (phase == 2) maxBodyHeightAchieved_ = gc_(2);
-    if (phase == 3) landStartPos_          = gc_.head(2);
   }
 
   void curriculumUpdate() {
-    rewards_->applyCurriculum("basic_joint_torque",   curriculums_->operator[]("near_zero_start"));
-    rewards_->applyCurriculum("basic_joint_speed",    curriculums_->operator[]("near_zero_start"));
+    // rewards_->applyCurriculum("basic_joint_torque",   curriculums_->operator[]("near_zero_start"));  // superseded by basic_joint_torqueSpeed (07-20, restored 07-23)
+    // rewards_->applyCurriculum("basic_joint_speed",    curriculums_->operator[]("near_zero_start"));  // superseded by basic_joint_torqueSpeed (07-20, restored 07-23)
+    rewards_->applyCurriculum("basic_joint_torqueSpeed", curriculums_->operator[]("near_zero_start"));
     rewards_->applyCurriculum("basic_smoothness",     curriculums_->operator[]("near_zero_start"));
     rewards_->applyCurriculum("basic_haa_pos",         curriculums_->operator[]("near_zero_start"));
     rewards_->applyCurriculum("basic_hfe_pos",         curriculums_->operator[]("near_zero_start"));
     rewards_->applyCurriculum("basic_kfe_pos",         curriculums_->operator[]("near_zero_start"));
     rewards_->applyCurriculum("basic_orientation",     curriculums_->operator[]("correction"));
     rewards_->applyCurriculum("basic_roll_pitch",      curriculums_->operator[]("near_zero_start"));
+    rewards_->applyCurriculum("basic_drift",           curriculums_->operator[]("correction"));
+    rewards_->applyCurriculum("basic_foot_slip",       curriculums_->operator[]("near_zero_start"));
+    rewards_->applyCurriculum("ph1_push_torque_imbalance_leg",  curriculums_->operator[]("near_zero_start"));
+    rewards_->applyCurriculum("ph1_push_torque_imbalance_type", curriculums_->operator[]("near_zero_start"));
 
     if (jumpMode_) {
       double cf = curriculums_->operator[]("correction");
@@ -1124,13 +1357,12 @@ class trainManager {
       rewards_->applyCurriculum("ph0_stand_foot_contact",        cf);
       /// Phase 1 — Push-off
       rewards_->applyCurriculum("ph1_push_vert_vel_aligned",    curriculums_->operator[]("correction"));
+      rewards_->applyCurriculum("ph1_push_vert_accel_aligned",  curriculums_->operator[]("correction"));
       rewards_->applyCurriculum("ph1_push_crouch",               curriculums_->operator[]("correction"));
       /// Phase 2 — Flight
-      // rewards_->applyCurriculum("ph2_flight_increment",         cf);  // commented out, see updateJumpReward()
       rewards_->applyCurriculum("ph2_flight_vel",               cf);
       /// Phase 3 — Land
       rewards_->applyCurriculum("ph3_land_foot_contact",        cf);
-      rewards_->applyCurriculum("ph3_land_position",            cf);
     }
 
     static auto adjustCmdLimit = [](Command &cmd, const double &factor){
@@ -1155,6 +1387,12 @@ class trainManager {
   double groundHeight_;
   double control_dt_;
   double simulation_dt_;
+  int simulationPerControl_;
+  // Actual elapsed sim time for the most recent control step (simulationPerControl_ *
+  // randomized substep dt) — equals control_dt_ exactly when simulation_dt_rand is off, and
+  // diverges from it by up to ~20% when on, since the substep count is fixed while dt varies.
+  // See randomizeSimulationDt(); consumed by ph1_push_vert_accel_aligned's finite difference.
+  double realizedControlDt_;
   raisim::ArticulatedSystem *robot_;
 
   /// robot config
@@ -1167,7 +1405,7 @@ class trainManager {
   Eigen::VectorXd gc_takeoff_; // RSI start pose for Flight-start episodes (just-left-the-ground configuration)
   Eigen::VectorXd gc_flight_;  // Flight-phase reward target pose; also the RSI start pose for Land-start episodes
   Eigen::VectorXd gc_land_;    // Land-phase reward target pose (currently == gc_flight_)
-  Eigen::Vector4d phaseRatio_ = {0.0, 1.0, 0.0, 0.0};  // RSI start-phase ratio [stand,push,flight,land]
+  Eigen::Vector3d phaseRatio_ = {1.0, 0.0, 0.0};  // RSI start-phase ratio [push,flight,land] — no Stand-start (see create())
   Eigen::VectorXd jointPGain_;
   Eigen::VectorXd jointDGain_;
   Eigen::VectorXd defaultPGain_;
@@ -1238,7 +1476,7 @@ class trainManager {
   Eigen::Matrix<double, 3, 4> footGRF_;
   std::vector<raisim::Vec<12>> pTargetSequence_;
 
-  double terminalRewardCoeff_ = -15.;
+  double terminalRewardCoeff_ = -30.;  // -15->-30 (07-15), alongside down-scaled Push/Flight per-step rewards (ph1_push_vert_vel_aligned/vert_accel_aligned) so the larger flat penalty doesn't land disproportionately harder on Land's lower per-step scale
   double max_time_            = 6.0;
   double episodeTimer_        = 0.0;
 
@@ -1253,21 +1491,26 @@ class trainManager {
   double jumpCommandDelayMin_        = 1.0;
   double jumpCommandDelayMax_        = 4.0;
   double noJumpProb_                 = 0.0;  // fraction of Stand-reaching episodes (startPhase_ 0 or 3) that never get a jump command
-  bool   noJumpEpisode_              = false; // sampled once per episode when startPhase_ is 0 or 3; forces jumpCommandDelay_ past max_time_
-  double pushMinHeight_              = 10.0;  // running min body height so far this Push visit (10.0 = "not yet observed" sentinel); latches ph1_push_crouch off / ph1_push_vert_vel_aligned on once it drops below 0.33
+  bool   noJumpEpisode_              = false; // sampled once per episode when startPhase_ is 3; forces jumpCommandDelay_ past max_time_ (vestigial post-07-15: episode always terminates on success before this could matter)
+  bool   pushStartFromStandPose_     = false; // set in reset_env() only when startPhase_==1; true iff this Push-start RSI episode began from gc_init_ (not gc_push_) — CommandCurriculum recording gates on this
+  bool   descendingFlightStart_      = false; // retired 07-20 alongside the descending-mid-flight RSI branch it flagged (see reset_env()'s Flight-start case) — never set true anymore, kept (not deleted) since placeAboveGround() still reads it at !descendingFlightStart_, which is now just always true
+  double pushMinHeight_              = 10.0;  // running min body height so far this Push visit (10.0 = "not yet observed" sentinel); latches ph1_push_crouch off / ph1_push_vert_vel_aligned+accel_aligned on once it drops below kCrouchLatchHeight_
   double flightPersistDuration_      = 0.0;
   double maxBodyHeightAchieved_      = 0.0;
-  double prevBodyLinVelZ_            = 0.0;
-  double prevBodyHeight_             = 0.0;  // gc_[2] as of the last updateReward() call — for ph2_flight_increment
+  double prevWorldVz_                = 0.0;  // gv_[2] (world frame) as of the last updateJumpReward() call — for ph1_push_vert_accel_aligned
+  double prevBodyHeight_             = 0.0;  // gc_[2] as of the last updateReward() call — for ph1_push_crouch
   double landingStableDuration_      = 0.0;  // all-feet stable contact duration in Phase 3
-  Eigen::Vector2d landStartPos_      = Eigen::Vector2d::Zero();  // body XY at Ph3 entry
+  // Horizontal (x,y) position as of entry into the current phase — set in enterPhase()/
+  // forceJumpPhase() (every phase, not just Land) and reset_env()'s RSI bookkeeping (episode start).
+  // Feeds basic_drift, the phase-generic successor to the old Land-only ph3_land_position.
+  Eigen::Vector2d phaseStartPos_     = Eigen::Vector2d::Zero();
   // RSI is not yet implemented: startPhase_ is always 1 (Push) for now, matching the old crouch-reset
   // behavior. Once RSI samples a random starting phase, this generalizes with no further changes here.
   int    startPhase_                 = 1;    // phase this episode began in — determines the success milestone
   bool   episodeSucceeded_           = false; // set once this episode's phase-dependent success milestone is reached
   bool   disableSuccessTerminal_     = false; // [TEST] tester.py: see setDisableSuccessTerminal()
   bool   disableAutoJumpCommand_     = false; // [TEST] tester.py: see setDisableAutoJumpCommand()
-  int    jumpDoneReason_             = 0;    // 0=ongoing, 1=success, 2=fall, 3=timeout, 4=flip, 5=crouch-too-low, 6=push-timeout, 7=flight-too-short
+  int    jumpDoneReason_             = 0;    // 0=ongoing, 1=success, 2=fall, 3=timeout, 4=flip, 5=crouch-too-low, 6=push-timeout, 7=flight-too-short, 8=land-timeout
   int    lastJumpDoneReason_         = 0;    // saved at reset_env() before clear; survives auto-reset
   std::string terminalBodyName_      = "";   // body that triggered contact-loop terminal this episode
   std::string lastTerminalBodyName_  = "";   // saved at reset_env(); survives auto-reset
@@ -1276,12 +1519,14 @@ class trainManager {
   double lastMaxSpeed_               = 0.0;
   std::vector<double> lastPerJointStats_;    // ditto, for getPerJointStats()
   std::string lastContactDebugInfo_  = "";   // ditto, for getContactDebugInfo()
-  static constexpr double kSuccessTerminalReward = 5.0;
+  static constexpr double kSuccessTerminalReward = 70.0;
   static constexpr double kCrouchHeightFloor_    = 0.2;  // m — see isTerminalState()
   static constexpr double kPushPhaseTimeout_     = 1.25; // s — see isTerminalState()
+  static constexpr double kLandPhaseTimeout_     = 1.0;  // s — see isTerminalState()
   static constexpr double kPushPhaseMinDuration_ = 0.08; // s (8 steps @ control_dt_=0.01) — see updateJumpPhase(); floor on Push before Push->Flight can fire
-  static constexpr double kPushRewardHeightFull_ = 0.3;  // m — see updateJumpReward(); min-height <= this gives full (1.0) scale on ph1_push_vert_vel_aligned
+  static constexpr double kCrouchLatchHeight_    = 0.40; // m — see updateJumpReward(); pushMinHeight_ crossing this latches ph1_push_crouch off / ph1_push_vert_vel_aligned+accel_aligned on
   static constexpr double kMinFlightDuration_    = 0.28; // s (28 steps @ control_dt_=0.01) — see enterPhase()/isTerminalState(); floor on Flight before Flight->Land is allowed to succeed
+  static constexpr double kPushStandFrac_        = 0.5;  // see reset_env(); of Push-start episodes, the fraction beginning from gc_init_ (standing) rather than gc_push_ (full crouch) — reintroduced 07-14 so crouch-initiation can be practiced without first fully mastering standing; 0.4->0.5 (07-15). With rsi.phase_ratio's 70% Push-start slice, this is 35%/35% of all episodes stand/crouch (gc_pushShallow_ partial-crouch pose retired 07-15, judged unnecessary after the gv_[2]>0 Push->Flight fix closed the free-fall exploit it was meant to help avoid)
   bool   flightTooShortFail_         = false; // set by enterPhase() when Flight->Land fires before kMinFlightDuration_; consumed and cleared by isTerminalState()
 
   // ── Jump mode helpers ──────────────────────────────
@@ -1350,14 +1595,21 @@ class trainManager {
     if (nextPhase == 2)
       maxBodyHeightAchieved_ = gc_(2);
     if (nextPhase == 3) {
-      landStartPos_          = gc_.head(2);
       // Flight-too-short fail: enterPhase(3) is only ever reached from jumpPhase_==2 (kNextPhase_
       // enforces this), so phaseTimer_ here is exactly the just-completed Flight visit's duration.
       // Closes an exploit where the policy skips through Flight almost immediately (near-zero apex)
       // just to reach Land's high per-step reward without earning a real jump. Land-start (RSI)
       // episodes never call enterPhase() to reach phase 3, so they're unaffected — the check only
       // fires for a Land actually reached by way of a genuine Flight visit.
-      if (phaseTimer_ < kMinFlightDuration_)
+      // Flight-start (startPhase_==2) episodes are exempted too (07-17, generalized 07-20 for the
+      // land-discovery curriculum): they're RSI-injected by design, and at the curriculum's low end
+      // (takeoffVz_ starting at v_takeoff_start_, e.g. 1.0 m/s) a genuinely short flight is exactly
+      // the intended easy end of that curriculum, not a policy discovering the same skip-through-
+      // Flight exploit this guards against. Safe to leave set for the rest of the episode: this
+      // project's FSM only ever visits Flight once per episode (episodes terminate at the first
+      // Land->Stand success), so there's no later, genuine Flight visit in the same episode this
+      // could incorrectly exempt.
+      if (phaseTimer_ < kMinFlightDuration_ && startPhase_ != 2)
         flightTooShortFail_ = true;
     }
     if (nextPhase == 0)
@@ -1367,12 +1619,15 @@ class trainManager {
       jumpCommandDelay_      = noJumpEpisode_ ? (max_time_ + 1.0)
                                               : uniformSampler(jumpCommandDelayMin_, jumpCommandDelayMax_);
 
-    // Phase-dependent episode success (RSI success redesign, see version2.md section 4):
-    // an episode that started in Land (startPhase_==3) succeeds when it gets through the *next*
-    // jump command (0->1); an episode that started anywhere else succeeds on its *next* landing (3->0).
-    if (!episodeSucceeded_ &&
-        ((startPhase_ == 3 && jumpPhase_ == 0 && nextPhase == 1) ||
-         (startPhase_ != 3 && jumpPhase_ == 3 && nextPhase == 0))) {
+    // Episode success (simplified 07-15): reaching a stable Land->Stand transition, regardless of
+    // startPhase_. Previously a Land-start episode's milestone was the *next* jump command (0->1) —
+    // that distinction is gone now that there's no Land->Stand->Push cycle in the deployment plan
+    // (real hardware hands off to a default controller at/after touchdown and re-triggers the jump
+    // policy fresh for the next attempt, rather than this policy itself running through a stand and
+    // waiting for a new command). So every episode — Push-start, Flight-start, or Land-start — now
+    // succeeds the moment it completes one full landing+stabilization, and terminates right there;
+    // no episode attempts a second jump.
+    if (!episodeSucceeded_ && jumpPhase_ == 3 && nextPhase == 0) {
       episodeSucceeded_ = true;
       jumpDoneReason_   = 1;
     }
@@ -1381,6 +1636,7 @@ class trainManager {
     phaseTimer_            = 0.0;
     flightPersistDuration_ = 0.0;
     landingStableDuration_ = 0.0;
+    phaseStartPos_         = gc_.head(2);  // basic_drift's reference point resets on every phase entry
   }
 
   void updateJumpPhase() {
@@ -1399,10 +1655,24 @@ class trainManager {
       // 1 → 2 (Push → Flight): all feet airborne for 0.02 s, but never before phaseTimer_ reaches
       // kPushPhaseMinDuration_ (8 steps / 0.08s) — closes an exploit where the policy skipped a
       // genuine push by going airborne almost immediately (2-4 steps in). Even the earliest jumps
-      // found during training took >=10 steps of Push, so this floor doesn't block real discovery;
-      // it also sits within the 8-frame history window the actor already sees, so the state should
-      // be well-observed at every point this gate could matter.
-      bool almostAirborne = allFeetAirborne();
+      // found during training took >=10 steps of Push, so this floor doesn't block real discovery.
+      // This is a ground-truth environment gate, not something the actor needs to perceive via its
+      // own history window to comply with — it fires the same regardless of what the actor's
+      // (07-15: 6-frame/0.05s) history can see.
+      //
+      // gv_[2]>0 re-added (07-18, re-test): this same condition was added 07-14 and removed 07-15
+      // after it produced a free-fall-during-crouch local optimum that was unescapable for many
+      // iterations (policy free-falls through crouch since a genuine vz<=0 descent can't trigger
+      // Push->Flight, landing on either a thigh-contact FALL or CROUCH_TOO_LOW). Without the
+      // condition, that free-fall pattern was replaced by a different one (user-observed, 07-18):
+      // the policy now keeps one or two feet in light/partial contact while dropping quickly through
+      // crouch, specifically to avoid ever satisfying allFeetAirborne() and thus avoid triggering
+      // FLIGHT_TOO_SHORT — i.e. it's gaming the *other* side of the same guard. This re-test predates
+      // any confirmation; the hypothesis is that the 07-15/16 history-window shortening (sparse
+      // 7-frame {0,1,2,4,8,16,30} -> contiguous 6-frame {0,1,2,3,4,5}) may have separately fixed the
+      // original free-fall local-optimum's escapability, in which case the condition can be restored
+      // to close the two-feet-drop gaming pattern without reintroducing the old unescapable trap.
+      bool almostAirborne = allFeetAirborne() && gv_[2] > 0.0;
       flightPersistDuration_ = almostAirborne
                              ? flightPersistDuration_ + control_dt_ : 0.0;
       if (flightPersistDuration_ > 0.02 && phaseTimer_ >= kPushPhaseMinDuration_)
@@ -1410,7 +1680,11 @@ class trainManager {
     }
     else if (jumpPhase_ == 2) {
       commandCurriculum_.accumulateFlightVel(gv_[0], gv_[1]);
-      flightPersistDuration_ = anyFootInContact()
+      // Flight -> Land requires descending (vz < 0, world frame) in addition to foot contact —
+      // foot contact alone can be momentarily true from a bounce still on the way up (e.g. a toe
+      // graze during ascent), which shouldn't count as touchdown.
+      bool descendingContact = anyFootInContact() && (gv_[2] < 0.0);
+      flightPersistDuration_ = descendingContact
                              ? flightPersistDuration_ + control_dt_ : 0.0;
       if (flightPersistDuration_ > 0.02)
         enterPhase(3);
@@ -1439,78 +1713,139 @@ class trainManager {
     if (jumpPhase_ == 1) {
       // Shared crouch-threshold latch: pushMinHeight_ (reset to the 10.0 sentinel on every entry to
       // Push) tracks the running minimum height so far this visit. Checking it before updating below
-      // reflects "ever reached below 0.33 before this step" — the step that first crosses the
-      // threshold still counts as "not yet crossed" for gating purposes below.
-      bool everBelowCrouchThresh = pushMinHeight_ < 0.33;
+      // reflects "ever reached below kCrouchLatchHeight_ before this step" — the step that first
+      // crosses the threshold still counts as "not yet crossed" for gating purposes below.
+      bool everBelowCrouchThresh = pushMinHeight_ < kCrouchLatchHeight_;
 
-      // Squared vz (07-08-21-54-33 form), but without that version's crouch-height scaling. Gated to
-      // only activate once the body has ever gone below 0.33m this Push visit — rewards the push-off
-      // itself, not any vertical velocity picked up before a genuine crouch is reached.
+      // Linear in vz (07-18; was squared, 07-08-21-54-33 form) — the squared form rewarded velocity
+      // near the 2.0 m/s clip disproportionately more than lower velocities, which was suspected of
+      // motivating excessive torque usage to chase the top of that curve; linear removes that
+      // superlinear incentive while still rewarding more push. No crouch-height scaling. Gated to
+      // only activate once the body has ever gone below kCrouchLatchHeight_ this Push visit — rewards
+      // the push-off itself, not any vertical velocity picked up before a genuine crouch is reached.
       double base_z_world = rot_.e()(2, 2);
       double vz_clipped = std::min(std::max(0.0, gv_[2]), 2.0);   // clip under 2.0 m/s vertical
       double vertVelReward = everBelowCrouchThresh
-                            ? vz_clipped * vz_clipped * std::exp(-17.2 * (1.0 - base_z_world)) : 0.0;
+                            ? vz_clipped * std::exp(-17.2 * (1.0 - base_z_world)) : 0.0;
       rewards_->record("ph1_push_vert_vel_aligned", vertVelReward);
 
+      // Vertical acceleration, world frame (finite difference of gv_[2] against prevWorldVz_, the
+      // previous control step's value — see prevWorldVz_ update below). Rewards only positive
+      // (upward) acceleration, clipped at 15 m/s^2; negative acceleration gets zero, not a penalty
+      // (the penalty side is already basic_joint_torque's job). Same orientation gate and same
+      // everBelowCrouchThresh latch as ph1_push_vert_vel_aligned — this is meant to give the deep-
+      // crouch moment (vz~0, torque near its peak) a positive counterweight to basic_joint_torque /
+      // ph1_push_torque_imbalance_*, which previously had nothing to compete against right at the
+      // bottom of the crouch (vert_vel_aligned is ~0 there by construction, since vz=0 is the
+      // turning point) — see claude/summary.md 07-12/13 CROUCH_TOO_LOW regression.
+      // Divides by realizedControlDt_ (true elapsed sim time this step), not the fixed nominal
+      // control_dt_ — with simulation_dt_rand on, the two can differ by up to ~20%, which would
+      // otherwise bias this finite difference every time the randomized dt strayed from nominal.
+      double accel_z = (gv_[2] - prevWorldVz_) / realizedControlDt_;
+      double accel_clipped = std::min(15.0, std::max(0.0, accel_z));
+      double accelReward = everBelowCrouchThresh
+                          ? accel_clipped * std::exp(-17.2 * (1.0 - base_z_world)) : 0.0;
+      rewards_->record("ph1_push_vert_accel_aligned", accelReward);
+
       // Descent-to-crouch shaping: rewards height loss each step while descending (vz < 0), but
-      // only until the body has ever gone below 0.33m this Push visit — a latch, not a per-step
-      // threshold check, so it doesn't reactivate if the body rises back above 0.33m before Push
-      // ends.
+      // only until the body has ever gone below kCrouchLatchHeight_ this Push visit — a latch, not a
+      // per-step threshold check, so it doesn't reactivate if the body rises back above
+      // kCrouchLatchHeight_ before Push ends.
       double heightDecrement = std::max(0.0, prevBodyHeight_ - gc_[2]);
       double crouchReward = (!everBelowCrouchThresh && gv_[2] < 0.0) ? heightDecrement : 0.0;
       rewards_->record("ph1_push_crouch", crouchReward);
       pushMinHeight_ = std::min(pushMinHeight_, gc_[2]);
+
+      { // Torque-imbalance shaping (mentor feedback, 07-12): penalize uneven |torque| usage across
+        // the 4 legs of the same joint type (_leg) and across HAA/HFE/KFE means (_type), Push-phase
+        // only — calibrated from push-window telemetry (debug.py's episode_torque_*.csv). Convex
+        // power law raw(x) = (x/100)^p with p = log(5)/log(2), so raw(100)=1, raw(200)=5 exactly;
+        // clipped at 5 to bound a single spike step the way basic_joint_torque/basic_joint_speed do.
+        // gf_, not a fresh getGeneralizedForce() call — see simulate()'s comment (07-20): avoids
+        // reading a stale-correction-vs-fresh-state reconstruction that can overshoot the true
+        // applied torque.
+        auto tau = gf_.tail(nJoints_).cwiseAbs();
+        auto typeVar = [](double a, double b, double c, double d) {
+          double m = (a + b + c + d) / 4.0;
+          return ((a - m) * (a - m) + (b - m) * (b - m) + (c - m) * (c - m) + (d - m) * (d - m)) / 4.0;
+        };
+        double haaVar  = typeVar(tau[0], tau[3], tau[6], tau[9]);
+        double hfeVar  = typeVar(tau[1], tau[4], tau[7], tau[10]);
+        double kfeVar  = typeVar(tau[2], tau[5], tau[8], tau[11]);
+        double haaMean = (tau[0] + tau[3] + tau[6] + tau[9]) / 4.0;
+        double hfeMean = (tau[1] + tau[4] + tau[7] + tau[10]) / 4.0;
+        double kfeMean = (tau[2] + tau[5] + tau[8] + tau[11]) / 4.0;
+        double typeMean = (haaMean + hfeMean + kfeMean) / 3.0;
+
+        double varLeg  = (haaVar + hfeVar + kfeVar) / 3.0;
+        double varType = ((haaMean - typeMean) * (haaMean - typeMean)
+                         + (hfeMean - typeMean) * (hfeMean - typeMean)
+                         + (kfeMean - typeMean) * (kfeMean - typeMean)) / 3.0;
+
+        constexpr double imbalancePow = 2.32193;  // log(5)/log(2): raw(100)=1, raw(200)=5
+        rewards_->record("ph1_push_torque_imbalance_leg",
+                          std::min(5.0, std::pow(varLeg / 100.0, imbalancePow)));
+        rewards_->record("ph1_push_torque_imbalance_type",
+                          std::min(5.0, std::pow(varType / 100.0, imbalancePow)));
+      }
     } else {
       rewards_->record("ph1_push_vert_vel_aligned", 0.f);
+      rewards_->record("ph1_push_vert_accel_aligned", 0.f);
       rewards_->record("ph1_push_crouch", 0.f);
+      rewards_->record("ph1_push_torque_imbalance_leg", 0.f);
+      rewards_->record("ph1_push_torque_imbalance_type", 0.f);
     }
 
     // ── Phase 2: Flight ───────────────────────────────────────────────────────
     if (jumpPhase_ == 2) {
       maxBodyHeightAchieved_ = std::max(maxBodyHeightAchieved_, gc_[2]);
-      // { // Reward proportional to height gained this step, only while ascending and below the fixed
-      //   // target height — commented out (switched back to ph2_flight_vel): unlike flight_vel, this
-      //   // term isn't gated on orientation, so it kept paying out during the high-vz start of Flight
-      //   // even while the robot tucked HAA inward — basic_haa_pos's penalty couldn't outweigh it.
-      //   constexpr double kFlightTargetHeight = 2.5;
-      //   double height_increment = (gc_[2] < kFlightTargetHeight) ? std::max(0.0, gc_[2] - prevBodyHeight_) : 0.0;
-      //   rewards_->record("ph2_flight_increment", height_increment);
-      // }
-      { // Ballistic velocity tracking (world frame); ascending only (vz >= 0); orientation-gated so
-        // bad-posture ascents (e.g. HAA tucked inward) don't collect this reward.
-        // vz_req = sqrt(2g*(h_cmd-z)): the ideal ascending velocity at height z
-        // for a trajectory that peaks at exactly h_cmd with vz=0.
+      { // Ballistic height-predicted tracking (07-23; replaces velocity tracking against a moving
+        // vz_req target). Ascending only (vz >= 0); orientation-gated so bad-posture ascents (e.g.
+        // HAA tucked inward) don't collect this reward — unchanged from the previous version.
+        //
+        // h_predicted = z + vz^2/(2g) is a ballistic invariant: once airborne, internal joint
+        // torques can't change the CoM's trajectory (only gravity acts on it), so this quantity
+        // stays constant — equal to the trajectory's actual eventual peak height — for the entire
+        // ascent, not just at takeoff. Reward is therefore an immediate, time-invariant verdict on
+        // push quality available from the very first Flight step, rather than the old vz-tracking
+        // formula's signal, which only sharpened gradually near the apex — better credit assignment
+        // back to the Push actions that actually determined the outcome (see session discussion).
+        //
+        // Height term uses a relative (ratio) error, not absolute — h_ratio_err = h_predicted/h_cmd
+        // - 1 — so a fixed-size miss is penalized less at higher commanded heights than at lower
+        // ones (a deliberate property of the ratio form, not an oversight). Horizontal velocity
+        // tracking (vx/vy) is unchanged from the previous version, added separately inside the same
+        // exponential at its original weight (4.0).
+        //
+        // k=155.5 for the height-ratio term calibrated to match the old formula's total accumulated
+        // reward on two reference trajectories (h_cmd=1.2m: takeoff 3.516 m/s reaching exactly 1.2m
+        // vs. takeoff 3.225 m/s reaching 1.1m) — see session discussion for the derivation.
         constexpr double kG = 9.81;
         double vz = gv_[2];
         if (vz >= 0.0) {
-          double vz_req = std::sqrt(std::max(0.0, 2.0 * kG * (kMaxHeight_ - gc_[2])));
+          double h_predicted  = gc_[2] + (vz * vz) / (2.0 * kG);
+          double h_ratio_err  = h_predicted / kMaxHeight_ - 1.0;
           double vx_err = gv_[0] - command_[0];
           double vy_err = gv_[1] - command_[1];
-          double vz_err = vz - vz_req;
-          double vel_err = vx_err*vx_err + vy_err*vy_err + vz_err*vz_err;
+          double horiz_err = vx_err*vx_err + vy_err*vy_err;
           double orient_gate = std::exp(-17.2 * (1.0 - rot_.e()(2, 2)));  // 0.1 at 30deg tilt
-          rewards_->record("ph2_flight_vel", std::exp(-4.0 * vel_err) * orient_gate);
+          rewards_->record("ph2_flight_vel",
+              std::exp(-155.5 * h_ratio_err * h_ratio_err - 4.0 * horiz_err) * orient_gate);
         } else {
           rewards_->record("ph2_flight_vel", 0.0);
         }
       }
     } else {
-      // rewards_->record("ph2_flight_increment",     0.f);  // commented out, see above
       rewards_->record("ph2_flight_vel",           0.f);
     }
     prevBodyHeight_ = gc_[2];
+    prevWorldVz_    = gv_[2];
 
     // ── Phase 3: Land ─────────────────────────────────────────────────────────
     if (jumpPhase_ == 3) {
       rewards_->record("ph3_land_foot_contact",  allFeetInContact() ? 1.0 : 0.0);
-      { // Horizontal drift from landing point: quadratic penalty on distance squared
-        double dx = gc_[0] - landStartPos_[0];
-        double dy = gc_[1] - landStartPos_[1];
-        rewards_->record("ph3_land_position", dx*dx + dy*dy);
-      }
     } else {
       rewards_->record("ph3_land_foot_contact", 0.f);
-      rewards_->record("ph3_land_position",     0.f);
     }
   }
 };

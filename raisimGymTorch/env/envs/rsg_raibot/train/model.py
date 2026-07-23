@@ -241,8 +241,72 @@ class RecurrentCritic(ppo_module.Critic):
         return value.reshape(-1, 1)
 
 
+# Phase-grouped reward accumulation. jumpPhase_ convention (trainManager.hpp): 0=Stand, 1=Push,
+# 2=Flight, 3=Land — matches train/debug.py's PHASE_NAMES. Index N_PHASES is reserved for the
+# "all steps, unfiltered" aggregate (i.e. what ENV/reward_mean used to approximate, except this one
+# is a genuine mean over every step of every env in the rollout, not a last-step-only snapshot).
+_PHASE_NAMES = ['stand', 'push', 'flight', 'land']
+_N_PHASES = len(_PHASE_NAMES)
+_ALL_KEY = 'all'
+
+
+class _PhaseRewardAccumulator:
+    """Running per-(phase, reward-term) sum/sumsq/count across an evaluate() rollout, built
+    directly from env.wrapper.rewardInfo()/phaseInfo() (bypassing pandas in the hot loop — a
+    DataFrame per step is wasteful when we only need a running sum here)."""
+
+    def __init__(self):
+        self._names = None   # reward term names, fixed order, 'reward_sum' excluded
+        self._sum = None      # (N_PHASES+1, n_terms)
+        self._sumsq = None    # (N_PHASES+1, n_terms)
+        self._count = None    # (N_PHASES+1,)
+
+    def add_step(self, env):
+        raw = env.wrapper.rewardInfo()          # list[dict[str,float]], len == num_envs
+        phases = env.get_phase_info()           # (num_envs,) int, same instant as `raw`
+
+        if self._names is None:
+            self._names = [k for k in raw[0].keys() if k != 'reward_sum']
+            n_terms = len(self._names)
+            self._sum = np.zeros((_N_PHASES + 1, n_terms))
+            self._sumsq = np.zeros((_N_PHASES + 1, n_terms))
+            self._count = np.zeros(_N_PHASES + 1)
+
+        vals = np.array([[d[k] for k in self._names] for d in raw])  # (num_envs, n_terms)
+
+        self._sum[_N_PHASES] += vals.sum(axis=0)
+        self._sumsq[_N_PHASES] += np.square(vals).sum(axis=0)
+        self._count[_N_PHASES] += vals.shape[0]
+
+        for p in range(_N_PHASES):
+            mask = phases == p
+            if mask.any():
+                v = vals[mask]
+                self._sum[p] += v.sum(axis=0)
+                self._sumsq[p] += np.square(v).sum(axis=0)
+                self._count[p] += v.shape[0]
+
+    def result(self):
+        """Returns {'names': [...], 'mean': {phase_label: {term: float}}, 'std': {...},
+        'count': {phase_label: float}} — phase_label in _PHASE_NAMES + ['all']."""
+        if self._names is None:
+            return {'names': [], 'mean': {}, 'std': {}, 'count': {}}
+        count_safe = np.maximum(self._count, 1.0)[:, None]
+        mean = self._sum / count_safe
+        var = np.maximum(self._sumsq / count_safe - np.square(mean), 0.0)
+        std = np.sqrt(var)
+        labels = _PHASE_NAMES + [_ALL_KEY]
+        return {
+            'names': self._names,
+            'mean': {labels[i]: dict(zip(self._names, mean[i])) for i in range(_N_PHASES + 1)},
+            'std':  {labels[i]: dict(zip(self._names, std[i]))  for i in range(_N_PHASES + 1)},
+            'count': {labels[i]: float(self._count[i]) for i in range(_N_PHASES + 1)},
+        }
+
+
 def evaluate(models, env, cfg, max_step=100, sleep_time=0.):
     env.turn_on_visualization()
+    reward_acc = _PhaseRewardAccumulator()
 
     if isinstance(models["actor"], ppo_module.MLP):
         for _ in range(max_step):
@@ -252,6 +316,7 @@ def evaluate(models, env, cfg, max_step=100, sleep_time=0.):
                 ot = env.observe(False)
                 at = models["actor"](torch.from_numpy(ot).cpu())
                 rt, terminal = env.step(at.cpu().detach().numpy())
+                reward_acc.add_step(env)
                 fe = time.time()
                 duration = cfg['environment']['control_dt'] - (fe - fs)
                 if duration > 0.:
@@ -271,6 +336,7 @@ def evaluate(models, env, cfg, max_step=100, sleep_time=0.):
                 if at.dim() == 1:
                     at = at.unsqueeze(0)
                 rt, terminal = env.step(at.cpu().detach().numpy())
+                reward_acc.add_step(env)
                 if ht is not None:
                     ht = ht.clone()
                     ht[:, terminal.astype(bool), :] = 0.0
@@ -280,7 +346,7 @@ def evaluate(models, env, cfg, max_step=100, sleep_time=0.):
                     time.sleep(duration)
 
     env.turn_off_visualization()
-    return env.get_reward_info()
+    return reward_acc.result()
 
 
 class RecurrentRolloutStorage(ppo_storage.RolloutStorage):

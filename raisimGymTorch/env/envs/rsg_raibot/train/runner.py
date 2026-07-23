@@ -79,6 +79,24 @@ total_steps = n_steps * env.num_envs
 
 avg_rewards = []
 
+# Explicit wandb logging sections for the phase-grouped reward stats (user-specified, 2026-07-18).
+# 'all' holds the always-active cmd_*/basic_* terms; each phase section holds only its own
+# ph{N}_* terms, except 'push' which also gets basic_joint_torqueSpeed specifically (the standing
+# torque-usage priority — see claude/summary.md). Update this alongside cfg.yaml's reward: block
+# whenever a reward term is added/removed/renamed, per CLAUDE.md's two-places rule.
+# basic_joint_torque/basic_joint_speed replaced by basic_joint_torqueSpeed (07-20).
+_WANDB_REWARD_SECTIONS = {
+    'all': ['cmd_angular', 'basic_joint_torqueSpeed', 'basic_smoothness',
+            'basic_haa_pos', 'basic_hfe_pos', 'basic_kfe_pos', 'basic_orientation',
+            'basic_roll_pitch', 'basic_drift', 'basic_foot_slip'],
+    'stand': ['ph0_stand_foot_contact'],
+    'push': ['ph1_push_vert_vel_aligned', 'ph1_push_vert_accel_aligned', 'ph1_push_crouch',
+             'ph1_push_torque_imbalance_leg', 'ph1_push_torque_imbalance_type',
+             'basic_joint_torqueSpeed'],
+    'flight': ['ph2_flight_vel'],
+    'land': ['ph3_land_foot_contact'],
+}
+
 actor = RecurrentActor(MLPActorNetwork(ob_dim, act_dim, cfg['mlp_net']['actor']),
                        ppo_module.MultivariateGaussianDiagonalCovariance(act_dim, env.num_envs, 1.0,
                                                                          NormalSampler(act_dim), cfg['seed']),
@@ -178,7 +196,7 @@ for update in range(15000):
 
         env.reset()
         env.clear_curriculum_buffers()
-        rew_info = evaluate({"actor": loaded_graph}, env, cfg, max_step=2 * n_steps)
+        reward_stats = evaluate({"actor": loaded_graph}, env, cfg, max_step=2 * n_steps)
         pre_stats = env.curriculum_stats()   # limits the eval ran at — printed below
         env.advance_curriculum_limits()
         post_stats = env.curriculum_stats()  # limits after advancement — written to CSV/wandb
@@ -187,15 +205,16 @@ for update in range(15000):
         _limits_path = saver.data_dir + "/command_limits.csv"
         if not os.path.exists(_limits_path):
             with open(_limits_path, 'w') as _f:
-                _f.write("iteration,lim_h,lim_px,lim_nx,lim_py,lim_ny,h_rate,px_rate,nx_rate,py_rate,ny_rate,success_rate\n")
+                _f.write("iteration,lim_h,lim_px,lim_nx,lim_py,lim_ny,h_rate,px_rate,nx_rate,py_rate,ny_rate,success_rate,takeoff_vz,land_rate\n")
         with open(_limits_path, 'a') as _f:
-            _f.write("{},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f}\n".format(
+            _f.write("{},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f}\n".format(
                 update,
                 pre_stats["lim_h"],  pre_stats["lim_px"], pre_stats["lim_nx"],
                 pre_stats["lim_py"], pre_stats["lim_ny"],
                 pre_stats["h_rate"], pre_stats["px_rate"], pre_stats["nx_rate"],
                 pre_stats["py_rate"], pre_stats["ny_rate"],
-                pre_stats["eval_success_rate"]))
+                pre_stats["eval_success_rate"],
+                pre_stats["takeoff_vz"], pre_stats["land_rate"]))
         ppo.writer.log({"Curriculum/eval_" + k: v for k, v in post_stats.items()}, step=update)
         print('{:<40} {:>6}'.format("eval success_rate / total: ",
               '{:.3f} / {:5.0f}'.format(pre_stats["eval_success_rate"],
@@ -215,10 +234,24 @@ for update in range(15000):
         print('{:<40} {:>6}'.format("ny_rate / lim_ny: ",
               '{:.3f} / {:.2f}'.format(pre_stats["ny_rate"],
                                        pre_stats["lim_ny"])))
+        print('{:<40} {:>6}'.format("land_rate / takeoff_vz: ",
+              '{:.3f} / {:.2f}'.format(pre_stats["land_rate"],
+                                       pre_stats["takeoff_vz"])))
 
-        del rew_info["reward_sum"]
-        ppo.writer.log({"ENV/reward_mean": rew_info.mean().to_dict(),
-                        "ENV/reward_std": rew_info.std().to_dict()}, step=update)
+        # Per-phase reward mean/std, accumulated over every step of every env across the whole
+        # 2*n_steps eval rollout (see model.py's _PhaseRewardAccumulator) — 'all' is the genuine
+        # full-rollout aggregate (replaces the old single-last-step-snapshot ENV/reward_mean/std);
+        # stand/push/flight/land are masked to steps where that env was actually in that phase.
+        # Which terms get logged under which section is the explicit _WANDB_REWARD_SECTIONS map.
+        _wandb_reward_log = {}
+        for _label, _terms in _WANDB_REWARD_SECTIONS.items():
+            for _term in _terms:
+                if _term in reward_stats['mean'][_label]:
+                    _wandb_reward_log[f"ENV/reward_mean/{_label}/{_term}"] = reward_stats['mean'][_label][_term]
+                    _wandb_reward_log[f"ENV/reward_std/{_label}/{_term}"]  = reward_stats['std'][_label][_term]
+        for _label in ['stand', 'push', 'flight', 'land', 'all']:
+            _wandb_reward_log[f"ENV/reward_sample_count/{_label}"] = reward_stats['count'][_label]
+        ppo.writer.log(_wandb_reward_log, step=update)
 
         env.reset(), ppo.reset()
         env.save_scaling(saver.data_dir + "/scale", str(update))

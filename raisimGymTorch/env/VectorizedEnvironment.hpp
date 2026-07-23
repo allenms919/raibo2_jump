@@ -44,11 +44,13 @@ class VectorizedEnvironment {
 
     environments_.reserve(num_envs_);
     rewardInformation_.reserve(num_envs_);
+    phaseInformation_.reserve(num_envs_);
     for (int i = 0; i < num_envs_; i++) {
       environments_.push_back(new ChildEnvironment(resourceDir_, cfg_, render_ && i == 0));
       environments_.back()->setSimulationTimeStep(cfg_["simulation_dt"].template As<double>());
       environments_.back()->setControlTimeStep(cfg_["control_dt"].template As<double>());
       rewardInformation_.push_back(environments_.back()->getRewards().getStdMap());
+      phaseInformation_.push_back(environments_.back()->getJumpPhase());
     }
 
     for (int i = 0; i < num_envs_; i++) {
@@ -166,6 +168,14 @@ class VectorizedEnvironment {
 
   const std::vector<std::map<std::string, float>>& getRewardInfo() { return rewardInformation_; }
 
+  // [DEBUG] Per-env jump phase, captured at the same point in perAgentStep() as rewardInformation_
+  // (right after step(), before any auto-reset) — so index i's entry always corresponds to the same
+  // step whose reward breakdown is in rewardInformation_[i], never a post-reset next-episode phase.
+  // Lets Python group/mask reward samples by phase across all envs during evaluate(), unlike
+  // getJumpPhase() below which only ever reads environments_[0] (a single representative env).
+  const std::vector<int>& getPhaseInfo() { return phaseInformation_; }
+  // [/DEBUG]
+
   void setCurriculumFactor(const std::string& factorName, const double &factorValue) {
     for (auto *env: environments_)
       env->setCurriculumFactor(factorName, factorValue);
@@ -183,6 +193,7 @@ class VectorizedEnvironment {
 
   std::pair<double, double> getJointStats() { return environments_[0]->getJointStats(); }
   std::vector<double> getPerJointStats() { return environments_[0]->getPerJointStats(); }
+  std::vector<double> getPerJointStatsSigned() { return environments_[0]->getPerJointStatsSigned(); }
   void setFixedCommand(double h, double vx, double vy) { environments_[0]->setFixedCommand(h, vx, vy); }
   int getJumpDoneReason() { return environments_[0]->getJumpDoneReason(); }
   int getJumpPhase() { return environments_[0]->getJumpPhase(); }
@@ -215,6 +226,7 @@ class VectorizedEnvironment {
                            Eigen::Ref<EigenBoolVec> &done) {
     reward[agentId] = environments_[agentId]->step(action.row(agentId));
     rewardInformation_[agentId] = environments_[agentId]->getRewards().getStdMap();
+    phaseInformation_[agentId]  = environments_[agentId]->getJumpPhase();  // pre-reset — see getPhaseInfo()
 
     float terminalReward = 0;
     done[agentId] = environments_[agentId]->isTerminalState(terminalReward);
@@ -227,6 +239,7 @@ class VectorizedEnvironment {
 
   std::vector<ChildEnvironment *> environments_;
   std::vector<std::map<std::string, float>> rewardInformation_;
+  std::vector<int> phaseInformation_;  // [DEBUG] see getPhaseInfo()
 
   int num_envs_ = 1;
   int obDim_ = 0, actionDim_ = 0;
