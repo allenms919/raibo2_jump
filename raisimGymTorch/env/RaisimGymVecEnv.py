@@ -140,9 +140,64 @@ class RaisimGymVecEnv:
         raw = np.array(self.wrapper.getPerJointStatsSigned(), dtype=np.float32)
         return raw[:12], raw[12:]
 
+    def _unpack_substep_stats(self, raw):
+        half = len(raw) // 2
+        n = half // 12
+        return raw[:half].reshape(n, 12), raw[half:].reshape(n, 12)
+
+    def get_substep_per_joint_stats_signed(self):
+        """Every physics substep's signed (torque, speed) from the control step just completed —
+        shape (numSubsteps, 12) each, vs. get_per_joint_stats_signed()'s single (12,) snapshot from
+        only the last substep. numSubsteps isn't fixed (simulation_dt_rand, episode ending
+        mid-control-step), so it's inferred from the returned array's length."""
+        raw = np.array(self.wrapper.getSubstepPerJointStatsSigned(), dtype=np.float32)
+        return self._unpack_substep_stats(raw)
+
+    def get_body_state(self):
+        """Returns (height, vx, vy, vz): body height above ground (m) and world-frame linear
+        velocity (m/s), read directly from the environment's cached state — no observation-pipeline
+        side effects (unlike calling observe() again, this doesn't draw from the shared RNG used for
+        domain randomization, nor touch any history stack)."""
+        raw = np.array(self.wrapper.getBodyState(), dtype=np.float32)
+        return raw[0], raw[1], raw[2], raw[3]
+
+    def get_last_body_state(self):
+        """Same as get_body_state(), but for the step that just ended (saved before auto-reset)."""
+        raw = np.array(self.wrapper.getLastBodyState(), dtype=np.float32)
+        return raw[0], raw[1], raw[2], raw[3]
+
+    def get_joint_angles(self):
+        """Returns (12,) raw joint angles (rad), [LF,RF,LH,RH]x[HAA,HFE,KFE] order — same ordering as
+        get_per_joint_stats()/get_per_joint_stats_signed(). Unlike the actor obs's joint-angle slice,
+        this is neither noised (randomizeState()) nor normalized — the true simulated pose."""
+        return np.array(self.wrapper.getJointAngles(), dtype=np.float32)
+
+    def get_last_joint_angles(self):
+        """Same as get_joint_angles(), but for the step that just ended (saved before auto-reset)."""
+        return np.array(self.wrapper.getLastJointAngles(), dtype=np.float32)
+
+    def get_vz_required(self):
+        """Returns the exact vzRequired value (m/s) ph1_push_vert_vel_aligned/accel_aligned's gating
+        used the last time updateJumpReward() ran during Push — read directly from trainManager's
+        cache, not recomputed independently, so it can never drift from what the reward actually
+        used. Only meaningful while jumpPhase_==1; stale (previous Push visit's value) otherwise."""
+        return float(self.wrapper.getVzRequired())
+
+    def get_motor_emf(self):
+        """This episode's fixed battery EMF (V), sampled once at reset_env() — see
+        trainManager.hpp's getMotorEmf(). The unloaded/best-case ceiling, not the instantaneous
+        (load-sagged) terminal voltage."""
+        return float(self.wrapper.getMotorEmf())
+
     def set_fixed_command(self, h, vx, vy):
         """Override command for the next episode. Sets randomize=false in CommandCurriculum."""
         self.wrapper.setFixedCommand(h, vx, vy)
+
+    def set_forced_start_phase(self, phase):
+        """[DEBUG] Force reset_env()'s RSI draw to always start at `phase`
+        (0=stand,1=push,2=flight,3=land). Persistent until called again; pass -1 to
+        clear the override and resume normal RSI sampling."""
+        self.wrapper.setForcedStartPhase(phase)
 
     def get_jump_done_reason(self):
         """Returns jumpDoneReason_ from env[0]: 0=ongoing, 1=success, 2=fall, 3=timeout."""
@@ -172,6 +227,17 @@ class RaisimGymVecEnv:
         """Same as get_per_joint_stats(), but for the step that just ended (saved before auto-reset)."""
         raw = np.array(self.wrapper.getLastPerJointStats(), dtype=np.float32)
         return raw[:12], raw[12:]
+
+    def get_last_per_joint_stats_signed(self):
+        """Same as get_per_joint_stats_signed(), but for the step that just ended (saved before auto-reset)."""
+        raw = np.array(self.wrapper.getLastPerJointStatsSigned(), dtype=np.float32)
+        return raw[:12], raw[12:]
+
+    def get_last_substep_per_joint_stats_signed(self):
+        """Same as get_substep_per_joint_stats_signed(), but for the step that just ended (saved
+        before auto-reset)."""
+        raw = np.array(self.wrapper.getLastSubstepPerJointStatsSigned(), dtype=np.float32)
+        return self._unpack_substep_stats(raw)
 
     def get_last_contact_debug_info(self):
         """Same as get_contact_debug_info(), but for the step that just ended (saved before auto-reset)."""
@@ -205,3 +271,9 @@ class RaisimGymVecEnv:
         """Immediately force env[0]'s jump phase (0=Stand, 1=Push, 2=Flight, 3=Land), bypassing
         the normal FSM transition legality check."""
         self.wrapper.forceJumpPhase(phase)
+
+    def set_command_live(self, h, vx, vy):
+        """Same effect as set_fixed_command(), but takes effect immediately instead of waiting for
+        the next reset() — for tester.py's continuous free-running episode, where there is no next
+        reset() to wait for."""
+        self.wrapper.setCommandLive(h, vx, vy)

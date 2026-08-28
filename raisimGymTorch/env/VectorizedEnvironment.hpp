@@ -194,7 +194,14 @@ class VectorizedEnvironment {
   std::pair<double, double> getJointStats() { return environments_[0]->getJointStats(); }
   std::vector<double> getPerJointStats() { return environments_[0]->getPerJointStats(); }
   std::vector<double> getPerJointStatsSigned() { return environments_[0]->getPerJointStatsSigned(); }
+  std::vector<double> getSubstepPerJointStatsSigned() { return environments_[0]->getSubstepPerJointStatsSigned(); }
+  std::vector<double> getBodyState() { return environments_[0]->getBodyState(); }
+  std::vector<double> getJointAngles() { return environments_[0]->getJointAngles(); }
+  std::vector<double> getLastJointAngles() { return environments_[0]->getLastJointAngles(); }
+  double getVzRequired() { return environments_[0]->getVzRequired(); }
+  double getMotorEmf() { return environments_[0]->getMotorEmf(); }
   void setFixedCommand(double h, double vx, double vy) { environments_[0]->setFixedCommand(h, vx, vy); }
+  void setForcedStartPhase(int phase) { environments_[0]->setForcedStartPhase(phase); }
   int getJumpDoneReason() { return environments_[0]->getJumpDoneReason(); }
   int getJumpPhase() { return environments_[0]->getJumpPhase(); }
   std::string getContactDebugInfo() { return environments_[0]->getContactDebugInfo(); }
@@ -203,6 +210,9 @@ class VectorizedEnvironment {
   int getLastJumpPhase() { return environments_[0]->getLastJumpPhase(); }
   std::pair<double, double> getLastJointStats() { return environments_[0]->getLastJointStats(); }
   std::vector<double> getLastPerJointStats() { return environments_[0]->getLastPerJointStats(); }
+  std::vector<double> getLastPerJointStatsSigned() { return environments_[0]->getLastPerJointStatsSigned(); }
+  std::vector<double> getLastSubstepPerJointStatsSigned() { return environments_[0]->getLastSubstepPerJointStatsSigned(); }
+  std::vector<double> getLastBodyState() { return environments_[0]->getLastBodyState(); }
   std::string getLastContactDebugInfo() { return environments_[0]->getLastContactDebugInfo(); }
 
   // [TEST] tester.py support.
@@ -217,6 +227,7 @@ class VectorizedEnvironment {
   }
   int getLiveJumpDoneReason() { return environments_[0]->getLiveJumpDoneReason(); }
   void forceJumpPhase(int phase) { environments_[0]->forceJumpPhase(phase); }
+  void setCommandLive(double h, double vx, double vy) { environments_[0]->setCommandLive(h, vx, vy); }
 
  private:
 

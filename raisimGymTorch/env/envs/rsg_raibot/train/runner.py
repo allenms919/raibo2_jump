@@ -81,20 +81,30 @@ avg_rewards = []
 
 # Explicit wandb logging sections for the phase-grouped reward stats (user-specified, 2026-07-18).
 # 'all' holds the always-active cmd_*/basic_* terms; each phase section holds only its own
-# ph{N}_* terms, except 'push' which also gets basic_joint_torqueSpeed specifically (the standing
-# torque-usage priority — see claude/summary.md). Update this alongside cfg.yaml's reward: block
-# whenever a reward term is added/removed/renamed, per CLAUDE.md's two-places rule.
-# basic_joint_torque/basic_joint_speed replaced by basic_joint_torqueSpeed (07-20).
+# ph{N}_* terms, except 'push' which also gets the torque/speed-effort terms specifically (the
+# standing torque-usage priority — see claude/summary.md) even though they're not push-gated in the
+# code. Update this alongside cfg.yaml's reward: block whenever a reward term is added/removed/
+# renamed, per CLAUDE.md's two-places rule.
+# basic_joint_torqueSpeed (07-20/07-23) removed 07-27, superseded back to separate
+# basic_joint_torque/basic_joint_speed plus the new basic_peak_pdTorque (renamed/reshaped basic_MOR 08-01).
+# ph1_push_torque_imbalance_leg/type both removed 07-27 (superseded by basic_joint_symmetry);
+# _type revived 07-28 (07-27-06-22-17 showed it's not fully redundant with basic_joint_symmetry —
+# see claude/summaries/0727.md); _leg removed entirely 08-12 (had stayed dead/commented-out since 07-27).
+# ph0_stand_foot_contact/ph3_land_foot_contact removed 08-04, folded into basic_foot_contact (also
+# now active in Push) — see trainManager.hpp's updateReward()/cfg.yaml.
+# basic_battery_limit added 08-19: soft substitute for the now-disabled battery water-filling action
+# clip (raibotController.hpp's advance()) — grouped alongside basic_MOR in both 'all' and 'push'
+# (same effort-constraint pairing 'push' already gives basic_MOR), since it's the same kind of
+# motor/battery-budget shaping term.
 _WANDB_REWARD_SECTIONS = {
-    'all': ['cmd_angular', 'basic_joint_torqueSpeed', 'basic_smoothness',
-            'basic_haa_pos', 'basic_hfe_pos', 'basic_kfe_pos', 'basic_orientation',
-            'basic_roll_pitch', 'basic_drift', 'basic_foot_slip'],
-    'stand': ['ph0_stand_foot_contact'],
+    'all': ['cmd_angular', 'basic_joint_torque', 'basic_joint_speed', 'basic_joint_accel', 'basic_MOR',
+            'basic_battery_limit', 'basic_smoothness', 'basic_haa_pos', 'basic_hfe_pos', 'basic_kfe_pos',
+            'basic_orientation', 'basic_roll_pitch', 'basic_drift', 'basic_foot_slip',
+            'basic_joint_symmetry', 'basic_foot_contact'],
     'push': ['ph1_push_vert_vel_aligned', 'ph1_push_vert_accel_aligned', 'ph1_push_crouch',
-             'ph1_push_torque_imbalance_leg', 'ph1_push_torque_imbalance_type',
-             'basic_joint_torqueSpeed'],
+             'basic_joint_torque', 'basic_joint_speed', 'basic_joint_accel', 'basic_MOR',
+             'basic_battery_limit', 'ph1_push_torque_imbalance_type'],
     'flight': ['ph2_flight_vel'],
-    'land': ['ph3_land_foot_contact'],
 }
 
 actor = RecurrentActor(MLPActorNetwork(ob_dim, act_dim, cfg['mlp_net']['actor']),
@@ -137,7 +147,7 @@ actor.compile(mode='default')
 critic.compile(mode='default')
 torch.set_float32_matmul_precision('high')
 
-for update in range(15000):
+for update in range(100000):
     start = time.time()
     env.reset(), ppo.reset()
     reward_ll_sum = 0

@@ -944,7 +944,7 @@ See `claude/summaries/0716.md` for full detail. Documents empirical Notion run r
 
 **Open issues:** bootstrap stutter reduced but not eliminated (~300 iterations); high-`lim_h` (0.8) height-tracking disengagement is a recurring pattern (not newly diagnosed) and still unresolved; whether the `CROUCH_TOO_LOW` landing plateau from 07-17-00-43-09 persists under the current full configuration is untested, but it's a come-and-go training pattern rather than a fixed defect and is **not currently present** — **not a priority**. (The value-function spike at the bootstrap's second gate pass is not an open issue to investigate — it's corroborating evidence, alongside the stutter, that the new height-command input confuses the network on first exposure to a novel value.)
 
-**Priority (per user, 2026-07-18):** the priority going forward is **hardware joint-limit torque usage and the front/hind HFE torque asymmetry** (Problem 4, unresolved since 07-06/07-07) — not `CROUCH_TOO_LOW`. Foot-slip is **not currently an observed problem**.
+**Priority (per user, 2026-07-18):** the priority going forward is **hardware joint-limit torque usage and the front/hind HFE torque asymmetry** (Problem 4, unresolved since 07-06/07-07) — not `CROUCH_TOO_LOW`. Foot-slip is **not currently an observed problem**. (Front/hind asymmetry judged resolved 2026-07-28 — see that date's entry: it's an inevitable consequence of the robot's geometry, properly handled by the MOR torque constraint itself, which teaches the policy to use all joints near their limit once height commands are high enough to demand it.)
 
 ---
 
@@ -974,7 +974,7 @@ See `claude/summaries/0720.md` for full detail. Recurring blocker across recent 
 
 **Fix: `07-21-05-15-22` — takeoff-velocity curriculum.** Flight-start RSI now always launches from `gc_takeoff_`, with vertical takeoff speed (`v_takeoff_start: 1.0`, `advance_vz: 0.1`) under its own curriculum instead of being tied to the sampled height command — starts with barely-leaves-the-ground jumps and ramps up as landing is mastered. `lim_h` starts advancing by iter.700. User's assessment: "extremely effective" — land-from-flight had been the single biggest bottleneck, and its instability was also destabilizing crouch-from-stand discovery; letting land discovery happen from early in training (~iter.350) fixed both crouch and land discovery together. This run is the first expected to actually confirm whether `basic_joint_torqueSpeed`/`simulate_motor_specs` help at high height commands, now that land discovery is no longer a confound.
 
-**Open issues:** (1) reward-tuning validation — phase-masked reward mean/std still doesn't show the clean increasing-mean/decreasing-std pattern hoped for, especially for the joint-position penalties (`basic_haa_pos`/`basic_hfe_pos`/`basic_kfe_pos`); user's own untested hypothesis is that this may relate to each phase defining a different target joint pose. Left explicitly open, not diagnosed. (2) torque overuse/front-hind asymmetry — whether the new torque-speed changes actually help is still unconfirmed; whether asymmetry is partly inevitable given the robot's geometry is unresolved; the underlying question of what the true optimal max-height motion is under hardware limits, and how high the robot can actually jump, is undecided. (3) overall reward-function complexity — per mentor's guidance (which the user agrees with), factors other than the reward function (architecture, history length, PPO hyperparameters, termination/state-transition conditions) may matter more; the current reward structure has grown complex to make the jump work, and whether that's the right approach at all is an open, abstract concern, not yet a concrete plan.
+**Open issues:** (1) reward-tuning validation — phase-masked reward mean/std still doesn't show the clean increasing-mean/decreasing-std pattern hoped for, especially for the joint-position penalties (`basic_haa_pos`/`basic_hfe_pos`/`basic_kfe_pos`); user's own untested hypothesis is that this may relate to each phase defining a different target joint pose. Left explicitly open, not diagnosed. (2) torque overuse/front-hind asymmetry — whether the new torque-speed changes actually help is still unconfirmed; whether asymmetry is partly inevitable given the robot's geometry is unresolved; the underlying question of what the true optimal max-height motion is under hardware limits, and how high the robot can actually jump, is undecided. *(Resolved 2026-07-28: asymmetry is inevitable given geometry, and is properly addressed by the MOR constraint itself — no longer treated as an open question.)* (3) overall reward-function complexity — per mentor's guidance (which the user agrees with), factors other than the reward function (architecture, history length, PPO hyperparameters, termination/state-transition conditions) may matter more; the current reward structure has grown complex to make the jump work, and whether that's the right approach at all is an open, abstract concern, not yet a concrete plan.
 
 **Follow-up — `simulate_motor_specs` had a deeper bug than first thought; `07-21-05-15-22` invalidated; see `claude/summaries/simulate_motor_specs.md` for full detail.** The torque-saturation correction in `trainManager.hpp::simulate()` turned out to have two compounding physics bugs (not just a read-back reporting artifact): (Bug 2) the per-substep correction assumed the previous correction was zero, causing torque to oscillate above the intended ceiling whenever clipping was *sustained* across consecutive substeps (exactly a push-off); (Bug 3) the clip *decision itself* was still judged against the contaminated reading, so a correction set while clipping was active could get "stuck" and even sign-flip once the true demand dropped back under the limit — corrupting the actuator model continuously through a jump's push→deceleration swings. Both bugs are in `simulate()`'s correction loop, independent of which curve `motor::getSaturatedTorqueAtMotorSpeed()` implements — so they predate the 07-20/21 motor-space→joint-space curve swap and likely apply to any run with `simulate_motor_specs: True`, not just this week's. **`07-21-05-15-22` (the takeoff-velocity-curriculum success above) ran on Bug 2's incomplete fix and should be treated as invalid** for torque-usage conclusions — its land/crouch-discovery success is still credited to the curriculum itself, but nothing about torque behavior from that run is trustworthy. Both bugs are now fixed and verified numerically against transition cases.
 
@@ -990,7 +990,7 @@ Side effect: raising the limit also removed an *accidental* backstop on the brak
 
 ## 2026-07-21/22 — MOR/`simulate_motor_specs` fix confirmed clean to end of training; `h_max` increase regresses into the mini-jump pattern again
 
-See `claude/summaries/0721.md` for full detail. `07-21-07-30-57` (the first run trained on the fully-fixed torque-saturation code, Bugs 1-4) is now confirmed clean through the end of training: `h_rate` holds 80-90% through iter.14950, `debug.py` shows torque visibly saturating at 80 Nm (the pre-fix oscillating-past-ceiling pattern is gone), and HAA/hind-HFE show slightly more usage than before — a small, confirmed step on the front/hind torque-asymmetry question (Problem 4), not a full resolution. Takeoff velocity still climbed to 2.7 m/s with no cap of its own; clipping it to 2 m/s remains proposed but unimplemented.
+See `claude/summaries/0721.md` for full detail. `07-21-07-30-57` (the first run trained on the fully-fixed torque-saturation code, Bugs 1-4) is now confirmed clean through the end of training: `h_rate` holds 80-90% through iter.14950, `debug.py` shows torque visibly saturating at 80 Nm (the pre-fix oscillating-past-ceiling pattern is gone), and HAA/hind-HFE show slightly more usage than before — a small, confirmed step on the front/hind torque-asymmetry question (Problem 4), not a full resolution *(fully resolved 2026-07-28 — see that date's entry)*. Takeoff velocity still climbed to 2.7 m/s with no cap of its own; clipping it to 2 m/s remains proposed but unimplemented.
 
 Two follow-up runs then tried raising `h_max` now that the torque model is trustworthy — both regressed into the same high-`lim_h` "mini jump regardless of height command" collapse documented since 07-16/17: `07-21-19-38-17` (`h_max: 1.8`) advances `lim_h` to 0.65 by iter.5000, then collapses once the height command reaches ≈1.45m; `07-22-04-07-12` (`h_max: 1.5`) advances to `lim_h`=0.55 by iter.3700, then collapses at ≈1.35m. Both collapse near the same absolute height despite different `h_max` ceilings — suggesting the trigger may be tied to something around that 1.35-1.45m magnitude itself, not purely the curriculum ceiling. **Open:** whether this is the same root cause as the original 07-18/19 regression (crouch-height-floor blocking the policy's only lever right after a new high `h_cmd` is introduced) or a new failure mode now that torque properly saturates — not diagnosed this session.
 
@@ -1004,7 +1004,7 @@ See `claude/summaries/0722.md` for full detail. New per-step debug.py instrument
 
 **Mitigation implemented:** `basic_smoothness` raw clip lowered `15.0 → 10.0` in `trainManager.hpp` (recompiled); user separately loosened several related coefficients in `cfg.yaml` (`basic_smoothness` end `-5.0→-1.0`, `basic_joint_torqueSpeed` end `-1.0→-0.8`, `ph1_push_vert_vel_aligned` end `5.0→4.0`, `ph1_push_vert_accel_aligned` `0.3>>0.3→0.4>>0.4`, `ph1_push_torque_imbalance_leg` end `-0.5→-0.4`, `ph1_push_torque_imbalance_type` end `-0.2→-0.4`) — new theoretical smoothness ceiling `-10` (down from `-75`). Rationale: MOR + the fixed `simulate_motor_specs` now enforces the real hardware torque ceiling directly, so penalty terms no longer need to be extreme to prevent unsafe torque usage. **A run with these new coefficients is in progress; results not yet available.**
 
-**RNG/seed mechanics traced in full** (see `claude/summaries/0722.md` for the complete chain): `debug.py`'s seed is always fixed to `0` (default in `RaisimGymVecEnv.__init__`, never overridden), and no reseeding happens between episodes within one session — the whole session is one deterministic, fully-reproducible-on-relaunch chain. **Correction:** an earlier working theory this session concluded the opposite ("seed isn't fixed, so the mentor's fixed-seed initialization-bias concern is resolved") — this was wrong and has been corrected; that concern is still open. Separately (training-time): `trainManager::gen_` is `thread_local static`, so the RNG is shared per-OS-thread, not per-environment (~8-9 envs share one stream at `num_envs=100`/`num_threads=12`), and `VectorizedEnvironment::setSeed()`'s per-env seed increment has an unsynchronized data race in its parallel loop — both noted as real findings, not acted on.
+**RNG/seed mechanics traced in full** (see `claude/summaries/0722.md` for the complete chain): `debug.py`'s seed is always fixed to `0` (default in `RaisimGymVecEnv.__init__`, never overridden), and no reseeding happens between episodes within one session — the whole session is one deterministic, fully-reproducible-on-relaunch chain. **Correction:** an earlier working theory this session concluded the opposite ("seed isn't fixed, so the mentor's fixed-seed initialization-bias concern is resolved") — this was wrong and has been corrected; that concern is still open. Separately (training-time): `trainManager::gen_` is `thread_local static`, so the RNG is shared per-OS-thread, not per-environment (~8-9 envs share one stream at `num_envs=100`/`num_threads=12`), and `VectorizedEnvironment::setSeed()`'s per-env seed increment has an unsynchronized data race in its parallel loop — both noted as real findings, not acted on. *(Judged a non-issue 2026-07-28: user does not consider per-thread RNG sharing/the seed race a real problem, especially once `num_envs` is increased — not planned to be acted on.)*
 
 **Next steps (user's list):** (1) confirm max height reachable under MOR + new tuning; (2) test URDF hard limit raised to 200 with MOR active to see actual torque spikes, reconsider MOR's braking-quadrant limits if needed; (3) add randomized init steps before episode start for real-world-deployment prep; (4) reintroduce a Stand phase gated on jump commands; (5) consider sinusoidal jump-phase embedding; (6) try a 5-frame history window; (7) Raisin install + real-world testing.
 
@@ -1016,10 +1016,1286 @@ See `claude/summaries/0722.md` for full detail. New per-step debug.py instrument
 
 See `claude/summaries/0723.md` for full detail. A genuinely successful session: `07-23-20-10-43` reached a stable **1.77m jump with no mini-jump or land-oscillation collapse anywhere in the whole run** (`lim_h=0.97` by iter.13150), validating three changes together — the finer `0.01m` height curriculum (`advance_delta_h` `0.05→0.01`, `quality_threshold_h` replaced by a height-relative `quality_threshold_h_ratio` of `1/24`, first-rung bootstrap removed entirely), a redesigned `ph2_flight_vel` (ballistic height-predicted tracking — `h_predicted = z + vz²/(2g)`, a genuine ballistic invariant for a rigid body in free flight, not just a simplification — replacing velocity-vs-moving-target tracking; `exp(-155.5·(h_predicted/h_cmd−1)² − 4·horiz_err)·orient_gate`, `k=155.5` calibrated to match the old formula's total reward on two reference trajectories), and the `kSuccessTerminalReward`/`kLandPhaseTimeout_`/`basic_orientation` combination from 07-22 (a first attempt at `kSuccessTerminalReward=100` alongside the new curriculum/flight_vel still hit land-oscillation; reducing to `70` combined with `kLandPhaseTimeout_` `1.5→1.0` and `basic_orientation` `3.0→2.0` finally cleared it). User's own assessment of the height curriculum: the old coarse `0.05m`/bootstrap approach made training abruptly unstable in many cases; the `0.01m` steady-rate advance is a confirmed real improvement, not just a simplification.
 
-**MOR Bug 4 found recurring — even the raised 1000 Nm actuation limit isn't always enough.** Chasing a user-reported >400 Nm `debug.py` reading via the per-joint signed CSV logger found a single control step (step 51) where three joints simultaneously blew past the intended ±80 Nm ceiling (`RF-HFE: -396.5 Nm`, `LF-KFE: 220.6 Nm`, `LF-HFE: -134.4 Nm`) while every neighboring step showed clean ±80 Nm pinning — a one-step, multi-joint, self-recovering signature pointing to a genuine transient raw-PD-demand spike exceeding even the raised 1000 Nm ceiling, reproducing Bug 4's exact mechanism (the "zero-and-read" `pdOnlyVec` capture silently truncating whenever true demand exceeds *whatever* the current actuation limit is — raising the limit only moves the threshold, it doesn't close the gap, since there's still no way to read a genuinely unclamped torque through the public API at any limit). Independently confirmed via Notion run notes and a direct `simulate_motor_specs:False` test: raw torque does peak over 400 Nm with MOR off. Tied to the same underlying mechanism as `basic_smoothness` spikes (KAIST Hound paper's Fig. 11: a sudden action/target jump is simultaneously the cause of torque saturation *and* the direct input to the smoothness penalty — two symptoms of one event, not independently coincidental). **Infrastructure change made to support future testing** (not a fix): the RaiSim actuation limit is now decoupled from `simulate_motor_specs` via a new cfg key `urdf_actuation_limit` (default `1000.0`, always applied regardless of the MOR flag) — previously disabling MOR silently reverted to RaiSim's default ~90.86 Nm limit rather than exposing the true unclipped demand. **Left open, not resolved this session.**
+**MOR Bug 4 found recurring — even the raised 1000 Nm actuation limit isn't always enough.** Chasing a user-reported >400 Nm `debug.py` reading via the per-joint signed CSV logger found a single control step (step 51) where three joints simultaneously blew past the intended ±80 Nm ceiling (`RF-HFE: -396.5 Nm`, `LF-KFE: 220.6 Nm`, `LF-HFE: -134.4 Nm`) while every neighboring step showed clean ±80 Nm pinning — a one-step, multi-joint, self-recovering signature pointing to a genuine transient raw-PD-demand spike exceeding even the raised 1000 Nm ceiling, reproducing Bug 4's exact mechanism (the "zero-and-read" `pdOnlyVec` capture silently truncating whenever true demand exceeds *whatever* the current actuation limit is — raising the limit only moves the threshold, it doesn't close the gap, since there's still no way to read a genuinely unclamped torque through the public API at any limit). Independently confirmed via Notion run notes and a direct `simulate_motor_specs:False` test: raw torque does peak over 400 Nm with MOR off. Tied to the same underlying mechanism as `basic_smoothness` spikes (KAIST Hound paper's Fig. 11: a sudden action/target jump is simultaneously the cause of torque saturation *and* the direct input to the smoothness penalty — two symptoms of one event, not independently coincidental). **Infrastructure change made to support future testing** (not a fix): the RaiSim actuation limit is now decoupled from `simulate_motor_specs` via a new cfg key `urdf_actuation_limit` (default `1000.0`, always applied regardless of the MOR flag) — previously disabling MOR silently reverted to RaiSim's default ~90.86 Nm limit rather than exposing the true unclipped demand. **Left open, not resolved this session.** *(Resolved 2026-07-28: `urdf_actuation_limit` raised to `10000.0` in `cfg.yaml` — current live config — closes this transient-spike recurrence.)*
 
 **Widened braking/regen-quadrant MOR implemented**, per the KAIST Hound paper's Fig. 3(a) (real motors have a wider operating region in the braking/regen quadrants than driving, due to back-EMF headroom): `motor::getSaturatedTorqueAtMotorSpeed()` (`robotParameter.hpp`) now uses one continuous, symmetric curve — flat `+80 Nm` to `20 rad/s`, taper through `0` at `30 rad/s` (driving, unchanged), continuing to `-80 Nm` by `40 rad/s` (new widened braking bound), flat beyond — calibrated to exact user-specified points, exposed as a shared function so `basic_joint_torqueSpeed`'s reward uses the identical curve as the physics clip (driving/braking branches, deadband-based scaling in the braking direction so the `80 Nm` peak always scores `raw=10` regardless of speed/quadrant). New Land-phase terminal (`kLandPhaseTimeout_`, `jumpDoneReason_=8`) added alongside the reward retuning above.
 
-**Open, explicitly unresolved: does the smoothness penalty actually teach the network to violate MOR less, given enough iterations?** Per Notion run notes: *"We didn't have enough iterations to see if the smoothness penalty works and reduces MOR violation. std of smoothness penalty was actually growing."* A detailed conceptual discussion this session worked through why this is an empirical question, not guaranteed by the reward design: PPO trains on advantage (return minus the critic's learned baseline), not raw discounted return — whether the network refines toward smoother commands over more iterations depends on whether exploration actually samples a smoother alternative achieving an equal-or-better outcome, mirroring the KAIST Hound paper's Fig. 12 (violation ratio rises then falls over training). Not yet confirmed either way.
+**Open, explicitly unresolved: does the smoothness penalty actually teach the network to violate MOR less, given enough iterations?** Per Notion run notes: *"We didn't have enough iterations to see if the smoothness penalty works and reduces MOR violation. std of smoothness penalty was actually growing."* A detailed conceptual discussion this session worked through why this is an empirical question, not guaranteed by the reward design: PPO trains on advantage (return minus the critic's learned baseline), not raw discounted return — whether the network refines toward smoother commands over more iterations depends on whether exploration actually samples a smoother alternative achieving an equal-or-better outcome, mirroring the KAIST Hound paper's Fig. 12 (violation ratio rises then falls over training). Not yet confirmed either way. *(Answered 2026-07-28: confirmed **no** — smoothness does not teach reduced MOR violation, which is why its coefficient was down-tuned; `basic_joint_torque`/`basic_peak_pdTorque` were introduced instead specifically to do this job, and are confirmed effective at it. See that date's entry.)*
 
 **Next steps (user's own list of ideas, not fixed milestones):** (1) confirm smoothness reduces MOR violation given more iterations, via `simulate_motor_specs:False` in debug.py; (2) FSM/observation redesign — a jump-toggle bit + 2-bit sinusoidal-style phase embedding (`stand=(0,1,0)`, `push=(1,0,1)`, `flight=(1,-1,0)`, `land=(1,0,-1)`), toggle switching `1→0` automatically after a fixed hardcoded time rather than via contact detection, addressing the no-contact-sensing deployment constraint; (3) RSI change to include Stand phase again, specifically to train the Land→Stand transition; (4) initial-state randomization for Stand once the full cycle is learned (or carrying over final Land states directly into the next episode's init, approximating consecutive jumps), plus mentor's suggestion of some actor-inactive physics-only initial steps; (5) final actor training run with increased `num_envs` and many iterations; (6) Raisin deployment.
+
+---
+
+## 2026-07-24 through 07-28 (in progress) — MOR/asymmetry root-causing → reward redesign → early-training discovery-sparsity fix
+
+See `claude/summaries/0727.md` for full detail, including the 07-24/25/26 run history (previously missing from
+this file) that motivated the redesign, the user's full per-term design rationale, and the Korean-language
+07-26 brainstorm notes.
+
+**07-24/25/26 findings that drove the redesign:** `07-24-10-46-05` (h up to 1.4m): with `simulate_motor_specs:
+False`, torque genuinely exceeds the intended limit above a certain height and the robot tilts to one side —
+smoothness/torque-speed penalties alone weren't containing real MOR violation. `07-25-02-03-53`: confirmed
+hind-leg joint-angle/GRF asymmetry (one hind leg reaches back properly, the other doesn't). `07-26-03-09-26`:
+long crouch-too-low local-optimum stretch (iter.7000–24000, recurring near end of training); close-out
+brainstorm concluded smoothness doesn't discourage *sustained* MOR violation (only the entry into it), and
+directly proposed most of the 07-27 reward changes below.
+
+**07-27 reward redesign** (`trainManager.hpp`/`cfg.yaml`, see `claude/summaries/0726.md` for the mechanical
+diff and `0727.md` for rationale): re-invited `basic_joint_torque`/`basic_joint_speed` (mean-based efficiency
+penalties) + new `basic_peak_pdTorque` (pre-saturation PD-demand penalty, targets sustained MOR violation
+specifically, which smoothness can't); `basic_smoothness` coefficient lowered since it no longer needs to
+carry MOR suppression; new `basic_joint_symmetry` (joint-angle-based, targets the hind-leg asymmetry finding);
+`ph1_push_torque_imbalance_leg`/`_type` commented out to test whether balanced torque emerges naturally under
+MOR — **leg turned out unnecessary, but `_type` did not: removing it correlated with HAA outward motion
+disappearing**, so the revised conclusion is `_type` should be re-enabled, `_leg` can stay off; `vert_vel`/
+`accel` push rewards reclipped against `vzRequired` (the ballistic velocity needed for the current height
+command) instead of fixed clips, so their ceiling scales consistently with the height curriculum; `gc_push_`
+retuned to match the pose policies converge to on their own anyway; foot contact added to critic obs
+(redundancy with GRF still undecided).
+
+**07-27 run sequence — discovery-sparsity failure loop, then two fixes:** `07-27-05-34-11` (everything above
+at once): no push discovery. `07-27-05-43-53` (zeroed `basic_peak_pdTorque` alone): still no push discovery —
+ruled out as the sole cause. `07-27-06-06-25` (lowered `basic_joint_symmetry` `-4.0→-1.0`): **push discovery
+confirmed** — symmetry was (at least) one real blocker at full strength from iter.0. `07-27-06-22-17` (also
+moved `basic_peak_pdTorque` onto a new, much slower dedicated `pd_torque` curriculum instead of
+`near_zero_start`): crouch+push discovered by iter.6900, `lim_h` advanced to 0.71 by iter.19800 (terminated
+early at iter.20700 for time, not failure); confirmed `basic_peak_pdTorque` genuinely reduces real MOR
+violation (checked with `simulate_motor_specs:False`); open, undiagnosed 4300-iteration `lim_h` plateau at 0.01
+partway through.
+
+**07-28-00-09-30 (ongoing):** zeroed `basic_joint_symmetry` entirely on top of `07-27-06-22-17`'s config to
+isolate its early-training cost — crouch+push discovery dropped from iter.6900 to **iter.450** (~15x faster),
+confirming symmetry (not just pdTorque) was suppressing early discovery. `lim_h` starts advancing at iter.1700,
+but an undiagnosed accuracy plateau/degradation keeps it stuck at 0.02 through at least iter.3200. Still
+running as of session close.
+
+**User's updated framing (2026-07-28):** the plan to revert the whole 07-27 batch (per `0726.md`'s two revert
+paths) is **shelved for now** — the 07-27/07-28 sequence shows the redesigned rewards work once each new
+penalty's early-training curriculum pacing is softened individually (`basic_peak_pdTorque` → dedicated
+`pd_torque` curriculum; `basic_joint_symmetry` likely needs the same treatment, TBD). Work continues as
+incremental tuning on the current code, not a rollback.
+
+**07-28 implemented fixes (confirmed by `07-27-01-41-34` below), see `claude/summaries/0727.md` for full detail:**
+(1) `quality_threshold_h_ratio` `0.041667→0.04` (loosened the height-success tolerance slightly; superseded by
+(3) below within the same session). (2) `pd_torque` curriculum renamed `slow`; `basic_joint_symmetry` moved
+onto it at `0.0>>-1.0` (was `near_zero_start`, then briefly zeroed for the `07-28-00-09-30` isolation test);
+`ph1_push_torque_imbalance_type` revived at its unchanged `0.0>>-0.4` (`_leg` stays retired) since
+`07-27-06-22-17` showed it's not fully redundant with `basic_joint_symmetry` (HAA outward motion vanished
+specifically when `_type` was off); `runner.py`/`debug.py` wandb/printout lists updated to match. (3) Height
+success window redesigned in `commandCurriculum.hpp`: replaced the flat `quality_threshold_h_ratio` with a
+fixed takeoff-velocity tolerance (`quality_threshold_h_vel: 0.2` m/s) converted to an asymmetric height window
+via the same ballistic model `trainManager.hpp`'s `vzRequired` uses (`v_required = sqrt(2g(h_cmd-0.57))`,
+window `= [(v_required∓0.2)²/2g + 0.57]`) — window widens at higher `h_cmd` (e.g. ≈[0.76,0.84] at 0.8m,
+≈[1.51,1.69] at 1.6m) since `h(v)` is convex. All three recompiled clean; next run will be the first test of
+the combination.
+
+**Follow-up run `07-27-01-41-34` — combination validated; new push-oscillation local optimum found above
+h_cmd≈1.15m.** See `claude/summaries/0727.md` for full detail. This is the first run on the above three-item
+combination. **Confirmed working as intended:** `lim_h` starts advancing at iter.850 (slow-curriculum pacing fix
+holds — resolves the `07-28-00-09-30` `lim_h` plateau/accuracy-degradation open item), `basic_peak_pdTorque`
+reduces real MOR violation (checked via `simulate_motor_specs:False`), and the new velocity-derived
+height-quality window behaves appropriately. **Crouch-too-low local optimum still appears (iter.5700, self-escapes
+within ~2000 iterations)** — per user (2026-07-28), this termination is judged necessary/correct, not a bug to
+remove; possible future tuning (raising the terminal coefficient, or adding a dedicated penalty for body height
+close to the 0.2m floor) is noted but deliberately deprioritized for now. **New problem:** from iter.7450, `lim_h`
+reaches 0.64 then `h_rate` drops to zero — a push-oscillation local optimum specific to height commands above
+~1.15m, first discovered around `h_cmd=1.44`, which then contaminates already-mastered lower height commands too
+(`h_rate_below_ceiling` falls to ~0.4–0.5 from iter.18000 onward). 1.15m is the observed breaking point between
+reliable jumping and this trap — suspected (2026-07-28) to be driven by `basic_peak_pdTorque`'s raw penalty
+growing large enough (up to 50, ~103 Nm pre-saturation demand) to dominate/destabilize Push; mitigation applied
+same day (see below) but not yet run-validated.
+
+---
+
+## 2026-07-28 (cont.) — `basic_peak_pdTorque` clip lowered 50→15; status triage closing out several long-standing open items
+
+**Code change:** `basic_peak_pdTorque`'s clip lowered `50 → 15` in `trainManager.hpp` (the `record()` call, the
+driving-quadrant zero-ceiling degenerate case, and its comment) and `cfg.yaml`'s inline doc, as a direct
+candidate fix for `07-27-01-41-34`'s new push-oscillation local optimum above `h_cmd≈1.15m` — 15 corresponds to
+~91.8 Nm pre-saturation demand, vs. 50's ~103 Nm, so a single joint's raw penalty can no longer keep growing all
+the way to that point before capping. Recompiled clean. **Not yet run-validated.**
+
+**Status triage (user, 2026-07-28)** — closing out several items that had accumulated stale "open"/"unresolved"
+framing across recent entries above (see inline `*(...)*` annotations added retroactively at each):
+
+- **`07-28-00-09-30`'s `lim_h` plateau/accuracy degradation** — resolved by the new velocity-derived `h_rate`
+  evaluation window (`quality_threshold_h_vel`), confirmed in `07-27-01-41-34` above.
+- **Crouch-too-low local optimum recurring** — not a bug; the termination itself is judged necessary. Left as-is
+  for now; possible future tuning (larger terminal coefficient, or a dedicated near-floor penalty) noted but
+  deprioritized.
+- **`basic_foot_slip`** — its original motivating premise was wrong (the Push→Flight breakaway reward dip it was
+  built to explain was actually `basic_smoothness`, diagnosed 07-22/0722.md, not foot slip). The term itself is
+  not mandatory but is harmless, so it stays as-is; not a priority.
+- **Whether `basic_smoothness` teaches reduced MOR violation (open since 07-23)** — answered: **no, it doesn't.**
+  That's why its coefficient was down-tuned. `basic_joint_torque`/`basic_peak_pdTorque` were introduced
+  specifically to do this job instead, and are confirmed effective (see `07-27-06-22-17`/`07-27-01-41-34`).
+- **Braking/regen-quadrant clip** — stays unclipped as-is; user will separately ask their mentor before deciding
+  whether to add a symmetric cap. Not urgent.
+- **Front/hind HFE torque asymmetry (Problem 4, open since 07-06/07-07)** — resolved: the asymmetry is an
+  inevitable consequence of the robot's own geometry, but is properly handled by the MOR torque constraint
+  itself, which teaches the policy to draw on all joints up to their limit once a height command demands it.
+  No longer treated as an open reward-design problem.
+- **MOR Bug 4 recurring even at the 1000 Nm actuation limit (open since 07-23)** — resolved: `urdf_actuation_limit`
+  raised to `10000.0` in the live `cfg.yaml`.
+- **RNG/seed-sharing (`thread_local` `gen_`, `VectorizedEnvironment::setSeed()` race, open since 07-22)** — judged
+  a non-issue, especially once `num_envs` is increased further; not planned to be acted on.
+
+**Next planned direction (not yet started):** move on to (1) the sinusoidal/continuous phase embedding for the
+critic (replacing the current 2-bit Gray code), (2) reintroducing a Stand phase to RSI, and (3) initial-state
+randomization — the three items carried over from the 07-10 mentor-feedback list and 07-23's next-steps that
+have been deferred the longest.
+
+---
+
+## 2026-07-28 (cont. 2) — Jump-toggle / RSI-Stand-reintroduction / sinusoidal-phase redesign, fully implemented
+
+See `claude/summaries/0728.md` for full detail (code/cfg comments tag this work "07-29" — a mid-session
+date-rollover mistake, not a separate day). Picks up all three "next planned direction" items above except
+initial-state randomization (still deferred) and closes out a design review of `claude/prompts/jumpPhase_revised.md`.
+
+**Design, reached via review + iteration:** a **jump toggle** — a bit that flips false→true the instant a jump
+command fires and back to true→false after a fixed 3.0s (confirmed sufficient via a typical-duration
+re-derivation: push<0.8s + flight~1.0s@h_max=1.8m + land~0.5s = 2.3s typical, 1.75s of slack even at a
+worst-case-but-successful 1.25s push) — given directly to the **actor** (and thus the critic, via the shared
+`valueOb` head), unlike ground-truth phase, since it's genuinely deployable (no contact sensing needed). The
+critic's 2-bit Gray-code phase label is replaced by a **sinusoidal embedding** (`(cosθ,sinθ)` at
+stand/push/flight/land, radius 1 — confirmed a smaller radius wouldn't help, since per-dimension obs
+normalization rescales it away regardless). **Stand is reintroduced as an RSI start phase** (reversing 07-15),
+with `no_jump_prob=5%` (post-`lim_h`-advance only) and a pre-/post-advance jump-command-delay split
+(1.0–1.5s / 0.5–1.0s). Success requires **phase==Stand AND the toggle just switched to 0** — not toggle-expiry
+regardless of phase — and **Land-init episodes must additionally complete a second, self-initiated cycle**
+(their first, RSI-inherited cycle doesn't count, via a new `toggleCycleEarnsSuccess_` flag); a toggle expiring
+while still in Land is a neutral, zero-reward ending (new `jumpDoneReason_=9`, replacing the retired
+`kLandPhaseTimeout_` penalty terminal). `max_time` raised `4.0→5.6` (worst-case Land-init double-cycle timing is
+5.5s pre-advance; 5.6 leaves a small margin rather than sitting exactly on that ceiling, per this project's
+history of exact-boundary float bugs). Curriculum success/height stats now evaluated from both Stand-init and
+Land-init episodes (excluding no-jump episodes).
+
+**Implemented across:** `raibotController.hpp` (`CMD_DIM` 4→5, jump toggle added to `cmdCurrent_`),
+`Environment.hpp` (wiring), `trainManager.hpp` (new toggle state machine — `updateJumpToggle()` — plus RSI/FSM/
+terminal changes described above; Push-start RSI's pre-existing `pushStartFromStandPose_`/`kPushStandFrac_`
+50/50 stand/crouch split was briefly dropped then reinstated same session — push-from-stand isn't redundant
+with genuine Stand-start, it's extra crouch-from-standing practice volume during the bootstrap window; the
+toggle-timer pre-seed differs by branch, 0/0.35/0.6/2.0s for push-from-stand/push-from-crouch/flight/land),
+`cfg.yaml` (`max_time`, `jump_command`, `rsi.phase_ratio`),
+and `debug.py`/`tester.py` (reason-code display). Recompiled clean.
+
+**Open:** none of this has been run yet — first training run under the new design is the next step.
+
+## 2026-07-29 — Land->Stand made toggle-driven; debug.py forced-start-phase; phaseWeight/phase_ratio retune; land-init stall diagnostics; continuous jump-command signal
+
+See `claude/summaries/0729.md` for full detail.
+
+Land->Stand transition redesigned to be driven by exactly one thing — the jump toggle expiring — firing
+**unconditionally** regardless of foot contact; `landingStableDuration_>=0.5` is now purely a classifier at that
+instant (not-stable → real penalty terminal, `notStableInToggle_`/reason 9, no longer 0728's neutral/zero-reward
+exit; stable+`toggleCycleEarnsSuccess_` → success; stable+first-inherited-cycle → continue into Stand).
+`updateJumpPhase()`'s now-redundant `phaseTimer_`-freeze/`!jumpToggle_` guard removed as dead code given the
+toggle/phase invariant. Added a persistent forced-RSI-start-phase override (`setForcedStartPhase()`, wired
+end-to-end into `debug.py`'s `p<val>+Enter` field) for targeted land-init debugging. Retuned `basic_haa/hfe/kfe_pos`'s
+Stand `phaseWeight` back `10x→1x`, and `rsi.phase_ratio`'s land slice `0.1→0.15` (stand held at 0.15). Confirmed/
+finalized curriculum-eval population as Stand-init + Land-init unconditionally (no `lim_h`-advance gating, no
+height-quality skip for land-init — both superseded once the success-condition fix populated `maxBodyHeightAchieved_`
+properly for land-init); added per-population `_land`/`_stand` wandb stats alongside the combined ones.
+
+Extended diagnosis of a land-init (and, at a lower rate, stand-init) push-stall pattern: episodes stall at
+~0.45-0.46m — above `kCrouchLatchHeight_=0.40`, inside a genuine reward dead zone where neither `ph1_push_crouch`
+(descent-only) nor the `_aligned` terms (gated on crossing 0.40) fire — and time out. Working theory adopted: a
+flat binary jump-toggle bit combined with multi-phase RSI, without ground-truth phase, is a confusing signal for
+the actor. **Implemented fix:** `getJumpToggle()` changed from flat 0/1 to a continuous signal decaying linearly
+1.0→0.0 over `kJumpToggleDuration_` (3s) — purely observational, no FSM logic touched (verified every internal
+use of `jumpToggle_` is a strict bool). Recompiled clean.
+
+**Open:** none of this session's changes (Land->Stand redesign, phaseWeight/phase_ratio retune, continuous
+jump-command signal) have been run yet; whether the continuous signal actually fixes the stall pattern is
+untested. `CLAUDE.md`'s FSM table still describes the pre-toggle, stability-driven Land->Stand condition — stale.
+
+---
+
+## 2026-07-29 (cont.) — Continuous jump-command signal confirmed working; RSI ratio retune; initial-state-rand split into land/stand/push-from-stand schemes
+
+**Run result (user-reported):** a test run on the 0729 toggle-driven-Land->Stand + continuous jump-command-signal
+combination (pre-dating the changes below) showed `lim_h` advancing steadily with `h_rate` holding above 0.9 —
+confirming the working theory from the previous entry (a flat binary jump-toggle bit combined with multi-phase
+RSI, without ground-truth phase, was the confusing signal behind the land-init/stand-init push-stall pattern; the
+continuous 1.0→0.0 decay signal resolves it). Run ended early (by choice, not failure) to move to the next
+iteration below; full validation still pending the next run's results.
+
+**RSI ratio retune:** `rsi.phase_ratio` `[0.15, 0.5, 0.2, 0.15] → [0.15, 0.55, 0.15, 0.15]` (stand/push/flight/land).
+`kPushStandFrac_` (`trainManager.hpp`) `0.6 → 0.5` so the push slice splits evenly — with the new ratio this gives
+a straight **27.5% push-from-stand / 27.5% push-from-crouch** of all episodes (was 30%/20%), alongside 15%
+stand-init, 15% flight-init, 15% land-init.
+
+**Initial-state randomization split into three distinct schemes** (`reset_env()`'s `applyInitialStateRand` block),
+in two steps this session:
+
+1. First pass — split land-start from stand-start/push-from-stand: land-start keeps the original scheme (full
+   roll/pitch/yaw axis-angle tilt, std 0.1 rad; symmetric gaussian joint noise, std 7°) unchanged. Stand-start and
+   push-from-stand both switched to yaw-only orientation (roll/pitch held exactly level) and a new joint-noise
+   scheme: HFE/KFE uniform in `[-7°,+7°]` (bound, not gaussian std), HAA uniform **outward-only** in `[0°,+7°]`
+   (never inward) — sign per leg matches the existing flare convention (LF/LH outward=+, RF/RH outward=-).
+2. Second pass — stand-start given its own tilt back, separate from push-from-stand: stand-start now also gets
+   roll/pitch axis-angle tilt, but at a smaller std (**0.05 rad**, vs. land-start's 0.1 rad) plus full yaw.
+   Push-from-stand stays yaw-only, roll/pitch held exactly level. The joint-noise scheme from step 1 (HFE/KFE
+   ±7° uniform, HAA outward-only) is unchanged for both stand-start and push-from-stand.
+
+Net effect: three distinct orientation schemes now coexist — land-start (tilt std 0.1 + yaw, old joint noise),
+stand-start (tilt std 0.05 + yaw, new joint noise), push-from-stand (yaw only, new joint noise). All changes
+recompiled clean after each step.
+
+**Open:** results of the run launched on the initial-state-randomization changes not yet available — user will
+report back. Still to confirm: whether the continuous jump-command-signal result holds up over a full run (not
+just the early-terminated test), and whether the new stand-init/push-from-stand initial-state-rand scheme helps
+or hurts relative to the old uniform-for-all-three-branches scheme it replaced.
+
+---
+
+## 2026-07-30 — debug.py diagnostic overhaul finds a real HFE/KFE pos-penalty bug; h_max=1.6 reached, h_rate=0.94 final; height-incentive local optimum diagnosed (full detail: `claude/summaries/0730.md`)
+
+A chain of debug.py bugs (print-timing mismatch between pre-step `vobs` and post-step reward values; a
+mis-fix that called `env.observe()` twice per step and silently desynced the shared RNG domain-randomization
+stream, briefly making a checkpoint's *displayed* behavior look worse than it was without the model itself
+changing; a resulting array-length crash) were found and fixed, replacing the vobs-based state readout with new
+side-effect-free direct getters (`getBodyState()`/`getJointAngles()` + `last*` variants) and exposing the exact
+`vzRequired` gating threshold (`getVzRequired()`) and the full set of active Push-phase reward terms in debug.py's
+per-step print. None of this touched `runner.py` or training itself.
+
+That tooling directly enabled finding a real bug: `basic_hfe_pos`/`basic_kfe_pos` measure deviation from the
+Push-phase target pose (`gc_push_`, the crouch), but the step right before takeoff — maximally extended leg — is
+by construction the pose *furthest* from that target, so the penalty spiked hardest exactly when the push should
+have been paying off. This was the actual mechanism behind the `CROUCH_TOO_LOW` local optimum a 07-30-18-13-18 run
+hit at iter.4900–12000 (phaseWeight retuned twice this session — uniform 5x, then Stand1/Push3/Flight5/Land1;
+`initial_state_rand`'s curriculum switched `correction`→`near_zero_start`; `rsi.phase_ratio`→`[0.2,0.5,0.1,0.2]`).
+
+**Fix:** `basic_hfe_pos`/`basic_kfe_pos` raw values clipped at 0.4/0.8 in Push phase only (≈-2.8 total penalty
+against their -7.0/-3.5 coefficients; Stand/Flight/Land unaffected); `basic_smoothness`'s raw clip lowered
+10.0→5.0 (all phases — smoothness spikes for the same reason, abrupt PD-target reversal at takeoff).
+
+**Run 07-30-22-42-10 "1.6m jump" — completed.** iter.1500 `lim_h` advancing (land discovery in flight-init
+episodes was late, likely from flight's reduced 10% RSI share — not judged urgent); iter.8500 `lim_h` reached
+0.8; reached `h_max`=1.6 successfully. **iter.11200–26200: `h_rate` collapsed near zero** (while
+`h_rate_below_ceiling` held >0.8) — `CROUCH_TOO_LOW` local optimum isolated to near-ceiling h_cmd (1.4–1.6m)
+specifically, while lower commands kept jumping properly. **iter.26200 on: recovered** (with a further dip to
+~0.5 for ~2000 iters along the way); **training ended at `h_rate`=0.94**.
+
+**Diagnosis (discussion only, no code changes yet):** not one bad term — for high jumps, many cost terms spike
+together (`peakPdTorque` saturating, `smoothness` from abrupt takeoff deceleration, `hfe_pos`/`kfe_pos` from more
+dynamic extension — including in Flight right before landing, -4 to -6 there — `roll_pitch` from flight rotation
+the robot recovers from but still gets penalized for) while the terms meant to reward a *harder* jump
+(`vert_vel`/`vert_accel`/`flight_vel`) barely scale with h_cmd, since required takeoff velocity for 1.5m vs.
+1.6m differs by only a few percent. Confirmed independently: `kSuccessTerminalReward` is a flat `70.0` constant
+(`trainManager.hpp:1824`), completely height-independent — there is currently **no reward-side incentive that
+scales with jump height at all**, only cost-side terms that do. Past some height, `crouch_too_low`'s fixed
+zero-variance terminal penalty becomes a dominant strategy over an escalating-cost, flat-reward high-jump
+attempt — correct PPO behavior given the actual objective, not a training bug.
+
+**Four options weighed, undecided as of session end:** (1) reduce/clip the height-scaling penalties further —
+user's own assessment: just relocates the crossover height, would recur at a higher `h_max`; (2) reduce `h_max`
+back to ~1.5 — safer but caps discovery rather than finding the true achievable max; (3) bidirectional
+curriculum — let `lim_h` retreat, not just advance, if a height starts reliably hitting crouch-too-low (feasible:
+`jumpDoneReason_`/height pairs are already collectable per episode); (4) add a reward that scales with achieved
+height (event or dense, gated on landing within the quality-rate window) to restore a height-scaling incentive.
+My input: 1/2 don't fix the root cause; 3 and 4 aren't competing — 4 is the actual fix (restores the missing
+height-scaling incentive; scaling `kSuccessTerminalReward` by h_cmd would be the minimal version), 3 is
+worthwhile curriculum-hygiene regardless (a monotonic-only curriculum has no recovery mechanism). Recommended
+4 first, 3 as a standing safety net, skip 2, treat 1 as at most a minor supplement. **Nothing implemented from
+this discussion — decision deferred to next session.**
+
+---
+
+## 2026-07-31 — Crouch-termination mechanism diagnosed (majority-mode gradient capture); three reward/penalty redesigns implemented, none run yet (full detail: `claude/summaries/0731.md`)
+
+Long diagnostic session picking up `07-30`'s open collapse question, followed by three concrete implementations —
+nothing run yet, that's next session's job.
+
+**Diagnosis, arrived at jointly and confirmed against real data (not just plausible reasoning):** the
+15000-iteration `CROUCH_TOO_LOW` collapse near `h_max` isn't "crashing looks better than succeeding" — real
+episode-log totals show a completed 1.6m jump nets ~5x a crash's return, ruling that out directly. The actual
+mechanism is **majority-mode gradient capture**: PPO's gradient each iteration is a sample-weighted average over
+whatever's currently in that iteration's rollout (no replay buffer — the critic only ever sees the current
+batch), and a full-height jump has little local gradient room left (already fighting a dense, mutually-competing
+penalty structure near several hard constraints), while crouch-termination — simpler, less constrained — has
+real, easy, monotonic local gains available for a while, so it can win gradient share by sample-count even with
+a far lower ceiling. Once it exhausts its own local slack, its gradient pull weakens and the persistent (never
+fully extinguished) full-jump gradient wins back the majority, restarting the loop in the helpful direction.
+**Confirmed via wandb**: `PPO/value_function` spiked 500→1500 exactly at the iter.11260 transition (bimodal-
+outcome shock to the critic's fitting target); `PPO/surrogate` swung unusually wide in the same window
+(corrupted advantage estimates, not a trust-region blowup — `learning_rate` never moved); a 500-iteration
+partial-recovery-then-relapse (`h_rate` 0→0.1-0.3→0) is a real, not-yet-self-sustaining escape attempt, not "no
+progress." **Falsification check (user's own):** `ph1_push_crouch` and `basic_kfe_pos` mean/std show a pattern
+specific to the collapse window, not explained by generic motion-quality drift elsewhere — traced to a real
+mechanism: `kfe_pos`'s Push-phase raw value is clipped (`07-30` fix), so once a crouch passes that clip,
+descending *further* costs nothing more in `kfe_pos` penalty while `push_crouch` (uncapped at the time) kept
+paying more for continued descent — a structural incentive to over-crouch past exactly that threshold.
+
+**Implemented, addressing the diagnosis directly (all recompiled clean, `cmake`+`make -j$(nproc)`, none run):**
+1. `basic_haa_pos`/`hfe_pos`/`kfe_pos` Push-phase `phaseWeight`: `3.0 → 1.0` (Stand/Push/Land now all 1x, Flight
+   still 5x) — pushes the clip's saturation point deeper, narrowing the free-to-overcrouch window.
+2. `ph1_push_crouch` reshaped: old `max(0, prevHeight-height)` (uncapped, proportional to descent speed) →
+   `min(0.7, -gv_[2])` (same descent-speed proportionality, now capped at 0.7 m/s) — removes the other half of
+   the over-crouch incentive. `cfg.yaml` coeff `100.0>>100.0 → 1.0>>1.0` to match the new raw scale. Dead
+   `prevBodyHeight_` state removed.
+3. `basic_peak_pdTorque` fully redesigned across several iterations (URDF-limit anchoring, a symmetric-quadratic
+   mirror explored and rejected — diverges to −∞ past its peak, a real exploit risk given the negative
+   coefficient — landing on a linear-in-τ curve mirrored 180° about its own pivot): `raw(τ)=alpha·(exp(τ/scale)-1)`
+   for `τ≤80`, `10-alpha·(exp((160-τ)/scale)-1)` for `τ>80`, `alpha=0.0082258268`, `scale=12.47746611`. The
+   mirror gives exact value+slope continuity at the pivot for free (geometric property of point-reflection) and
+   — because the underlying curve is linear, not quadratic, inside the exponent — **converges** (not diverges)
+   to `~10.0082` past `τ=160`, so **no clip is needed anywhere**, unlike every prior version of this term.
+   Verified against five user-specified `(τ, speed)` conditions spanning both driving and braking quadrants that
+   the *existing* `tauEff` normalization logic needs no changes — all five land exactly on the curve's four
+   calibration points (`tauEff ∈ {0,60,80,160}`). Also removed both old hardcoded degenerate-case branches
+   (`ceiling<1e-3`/`headroom<1e-3`, previously pinned to a literal that had silently drifted out of sync across
+   two prior recalibrations) in favor of an epsilon floor that lets `tauEff` grow naturally — `rawAtTauEff()`
+   handles arbitrarily large `tauEff` gracefully with no special-casing needed.
+4. `ph2_flight_height_cleared` (new reward, targets the *different* mini-jump/height-undershoot local optimum,
+   not crouch-termination — confirmed it's recorded as exactly 0 for every crouch-terminated episode since it's
+   Flight-phase-only) implemented, then commented out at user's request pending analysis of runs that predate it.
+5. `jumpDoneReason` `9→8` renumbering (freeing the gap left by the already-retired old land-timeout reason) and
+   cleanup of several stale `kLandPhaseTimeout_` comment references, one of which had drifted to claim the
+   toggle-expiry terminal "ends neutrally" (it's a standard penalty terminal like any other).
+
+**Discussed, not implemented:** raising `num_envs` (100→200/400, already on the user's own roadmap) as a
+complementary noise-reduction measure — a binomial-variance argument shows the ~40 ceiling-command episodes per
+iteration at `num_envs=100` make the "unlucky iteration that seeds the cascade" scenario meaningfully more likely
+than at 400; also, since PPO's 32 gradient steps/iteration are fixed regardless of `num_envs`, more envs directly
+lowers per-step gradient variance via larger minibatches, not just via eval-stat smoothing.
+
+**Open issues:** nothing run yet — next session's priority is a training run combining all of the above, watching
+specifically whether the `h_cmd≈1.6m` collapse pattern recurs and, if so, resolves faster. A front/hind leg
+HFE+KFE reversal-*timing* lag (not just the known magnitude gap) was noticed in one log comparison, not yet
+investigated. A 15-step reward dead-zone (`vert_vel`/`vert_accel`/`crouch` all exactly zero, right after the
+crouch latch but before `vz` turns around) was identified but not addressed.
+
+## 2026-07-31 (cont., 2026-08-01) — `basic_smoothness` clip found to be the real cause of flight-init land-discovery
+becoming stochastic; `num_envs` raised to 400; full detail: `claude/summaries/0731.md`
+
+Continuation of the same diagnostic thread. Flight-init episodes (RSI straight into Flight, never visit Push)
+suddenly stopped finding Land. Investigated and **ruled out** `basic_peak_pdTorque` as the cause: computed the old
+(clip=15) vs. new (unclipped, self-bounding) curves point-by-point and found the new curve reads *lower* at every
+`tauEff` value — never harsher in peak magnitude. Also ruled out `flightTooShortFail_` (structurally exempted for
+flight-init episodes) and the `07-29-21-53-33` checkpoint's initial-state-rand scheme (identical to current except
+a `near_zero_start`-scaled magnitude multiplier added `07-30`, unrelated to this question).
+
+**User's own finding, confirmed by direct test:** `basic_smoothness`'s raw-value clip, progressively tightened
+`20.0→10.0→5.0` across `07-27→07-30`, was the actual cause. Reverting the clip to `20.0` produced Land discovery
+at iter.250. Diagnosis (user, verbatim): *"the problem isn't the magnitude itself. The gradient signal between
+more abrupt motions and more smooth motions has to be alive. Clipping completely gets rid of this signal."* — a
+hard clip zeroes the gradient for every step above threshold, removing exactly the signal early motion discovery
+needs to tell "worse" from "much worse." Treat this as a general caution for this project's other clipped-penalty
+terms, not a one-off. **Implemented:** clip left at `20.0` (user's own edit); `cfg.yaml` coefficient
+`basic_smoothness: -2.0 → -0.5` to compensate for the wider clip range.
+
+**`num_envs`: 100 → 400** — implemented (user, directly in cfg.yaml), the noise-reduction measure discussed but
+not implemented in the prior session.
+
+**Detour, fully backed out:** `ph0_stand_pose`/`ph3_land_pose` (revived the pre-`05-02` `ph0_prep_nominal_pose`/
+`ph3_land_nominal_pose` exponential-proximity-to-pose reward, `k=5.0`, targets `gc_init_`/`gc_land_`, `correction`
+curriculum flat `1.0>>1.0`) were implemented, recompiled, then fully deleted same session (via an interim
+commented-out state) once they weren't going into the upcoming test run. Net effect on the codebase: none.
+
+**Also live-edited this session:** `v_takeoff_start` (Flight-init RSI takeoff speed) `1.0 → 0.5`, testing whether
+the starting speed itself was too demanding for land discovery; `advance_vz` was briefly tried at `0.05` then
+reverted to `0.1` (net unchanged).
+
+**Open issues:** still nothing run. Next training run needs to combine: the prior session's three
+crouch-termination fixes (`phaseWeight` 3→1, `push_crouch` reshape, `basic_peak_pdTorque` redesign), this
+session's `basic_smoothness` fix, `num_envs=400`, and `v_takeoff_start=0.5` — and specifically watch both whether
+the `h_cmd≈1.6m` `CROUCH_TOO_LOW` collapse is avoided and whether learning stays steady throughout, not just
+whether Land is discovered at all. `basic_peak_pdTorque`'s "removes the flat zone above ~92 Nm" mechanism was
+never independently confirmed or denied — low priority unless the smoothness fix alone doesn't fully resolve
+flight-init land discovery. All other `0731` open items (`ph2_flight_height_cleared` disabled, front/hind
+HFE+KFE reversal-timing lag, post-crouch-latch reward dead-zone) carry forward unchanged.
+
+---
+
+## 2026-08-01 (cont. 3) — `basic_peak_pdTorque` → `basic_MOR`: redesigned to a saturating exponential (ceiling 20)
+after diagnosing the prior curve's gradient collapse above tauEff~100; old run killed, fresh detached run launched
+(full detail: `claude/summaries/0731.md`)
+
+**Diagnosis:** the `08-01` self-bounding exp-mirror curve (`raw(80)=5`, converging to `~10.0082`) has a slope that
+collapses almost immediately past 80 — 0.402 at tauEff=80 down to 0.016 at 120, 0.003 at 140 — so >90% of the
+total penalty is already banked by tauEff=100 with almost no gradient left distinguishing "somewhat over MOR" from
+"wildly over." This reproduces the same failure mode a hard clip has: once a policy drifts past ~100-110, there's
+no pushback pulling it back down, letting sustained MOR violation persist (ties into this file's majority-mode-
+gradient-capture / crouch-termination diagnosis from the prior entry).
+
+**Redesign, arrived at over several iterations:** a quadratic-above-80 form was rejected (ever-growing gradient
+correctly avoids collapse, but user wanted a bounded/converging curve instead). A user-proposed 3-parameter
+mirrored-exponential form aiming for `raw(80)=0, raw(90)=5, converge to 10` was found to be internally
+inconsistent as first written (forces the true asymptote to `2·alpha+10`, not 10, unless alpha=0 — which then
+breaks the other two anchors); solving it literally gave `alpha≈32, scale≈143`, asymptote `≈74`, not 10. A one-sign
+correction fixed it: `10 - alpha*exp((P-tauEff)/scale)` converges to exactly 10 for *any* alpha/scale, and only the
+product `alpha·exp(P/scale)` is identifiable — `P` collapses to a free reparameterization, reducing the whole
+thing to `raw(tauEff) = 10*(1-exp(-(tauEff-80)/scale))`, `scale=10/ln(2)`. **Final version, ceiling raised 10→20**
+at user's request specifically to retain more gradient at high violation (same anchors `raw(80)=0, raw(90)=5`):
+`raw(tauEff) = 20*(1-exp(-(tauEff-80)/34.7602665))` for `tauEff>80`, else 0 — ~9.5x more gradient retained at
+tauEff=140 than the ceiling-10 version, at the cost of larger raw values needing their own coefficient re-tuning.
+
+**Implemented:** renamed `basic_peak_pdTorque` → `basic_MOR` throughout (`trainManager.hpp`, `cfg.yaml`,
+`runner.py`'s wandb sections, `debug.py`'s print label, cross-file comments in `robotParameter.hpp`) with the new
+`rawAtTauEff` curve; the driving/braking `tauEff` normalization itself is unchanged. Recompiled clean. cfg
+coefficient carried over unchanged from `basic_peak_pdTorque` (`-0.7`) — flagged as not yet retuned against the
+new curve's larger raw-value scale.
+
+**Run management:** an existing training run (PID on the lab PC's physical terminal, no tmux/screen, not
+detached) was at iteration 2000 with the pre-`basic_MOR` binary; user had no physical/display access to that
+machine (RustDesk unusable, no monitor connected) and asked whether it could still be swapped out remotely —
+confirmed yes, since this session's shell access is independent of any display. Killed the old run's process group
+(lost ≤50 iterations since its last checkpoint), rebuilt, and launched a fresh run (**not retrain** — `basic_MOR`
+is a new term the old actor never saw, so starting clean was judged better than resuming) fully detached via
+`setsid nohup ... < /dev/null > logfile 2>&1 &`, reparented to init so it survives regardless of terminal/SSH/
+laptop state. New run confirmed alive: wandb run **`solar-sun-515`**, data dir `2026-08-01-09-17-25`.
+
+**Open issues:** this run is the first real test of the full accumulated stack (three `0731` crouch-termination
+fixes + `basic_MOR` + restored `basic_smoothness` clip + `num_envs=400` + `v_takeoff_start=0.5`) — nothing
+confirmed yet, watching for the same `h_cmd≈1.6m` collapse question as before, plus whether `basic_MOR`'s stronger
+high-violation gradient measurably reduces sustained MOR violation late in training. `basic_MOR`'s coefficient
+not yet retuned. All other carried-forward open items (`ph2_flight_height_cleared` disabled, front/hind HFE+KFE
+timing lag, post-crouch-latch dead-zone) unchanged.
+
+---
+
+## 2026-08-01 (cont. 4) — `solar-sun-515` reviewed (bad crouch motion under `basic_MOR`); phaseWeight/push_crouch
+retuned in response; `confused-sea-516` launched and progressing well; four general reward-design lessons; MOR-off
+sky-rocket confirms MOR is a binding constraint (full detail: `claude/summaries/0731.md`)
+
+`08-01-09-17-25` (**`solar-sun-515`**, the first `basic_MOR` run) reviewed: motion shows a bad crouch pattern —
+front shank contacts the ground during crouch, then the policy quickly snaps back to a proper crouch pose before
+pushing — inefficient for jumping but never abandoned once discovered, the concrete instance behind lesson 4
+below. In response, `phaseWeight` in Push was briefly raised `1→3` then reverted back to `1` same session (net
+unchanged from `0731`), and `ph1_push_crouch` was reshaped again: multiplied by `nFeetContact/4.0` (1.0 with all
+four feet grounded, 0.25 with one), coefficient `1.0>>1.0 → 1.5>>1.5` — intended to stop rewarding descent that
+isn't actually grounded. Separately (unrelated to the crouch investigation), probing `getJointVelocityLimits()`
+confirmed RaiSim silently auto-enforces the URDF's `velocity="31.5"` per-joint limit by default — the same class
+of hidden clamp Bug 4 found for torque, never previously noticed for speed — so a decoupled `urdf_velocity_limit`
+cfg override (mirrors `urdf_actuation_limit`'s pattern, defaults to 31.5, a no-op for training) was added for
+future `debug.py` use; not yet used for any actual investigation.
+
+New run **`confused-sea-516`** (`08-01-17-12-51`, PID 87095) launched on top of the accumulated stack plus the
+`push_crouch` change; progress so far (still ongoing): Land discovery from Flight-init episodes at iter.300,
+`lim_h` starts advancing iter.350, brief less-jump/crouch-termination local-optimum visits at iter.3800 (~100
+iters), 4650 (~250 iters, crouch-termination), 6100 and 9800 (~50 iters each, less-jump) — all self-recovered —
+`lim_h` reaches its 0.8 ceiling by iter.4900. **User's assessment: the resulting crouch motion is good, but the
+push_crouch contact-multiplier change is judged not to be the cause — most likely stochastic**, consistent with
+this project's repeated finding that identical settings can produce different outcomes across runs; crouch reward
+design is still flagged as needing further improvement, this run just happened to land well.
+
+`basic_MOR` evidence, still building: at fixed `lim_h=0.8` (post-ceiling), `basic_MOR`'s mean and std both slowly
+decrease over training — consistent with the redesigned curve's gradient (see prior entry) actually teaching
+reduced MOR violation, not just penalizing it — still needs a `simulate_motor_specs:False` check against the final
+motion to confirm this reflects genuinely reduced physical violation. Separately, with `simulate_motor_specs:False`
+and the URDF limits raised (removing all torque-based height braking), `h_cmd=1.6` makes the robot overshoot past
+2m — direct confirmation that MOR is a real, binding height-limiting constraint under the intended actuator model,
+not a redundant or cosmetic one.
+
+**Four general reward-design lessons** drawn from this session, stated as standing project principles:
+1. A clipped penalty removes the gradient inside the clipped region, not just its magnitude — `basic_smoothness`'s
+   old hard clip gave every motion above threshold the same value, forcing early exploration to search that whole
+   region blindly rather than being guided out of it.
+2. **What matters most is whether a gradient survives across the full range, not the absolute magnitude** — the
+   old, pre-`basic_MOR` `pdTorque` penalty gave a 100 Nm and a 200 Nm violation the identical value once past its
+   clip, while `basic_MOR`'s curve has nonzero gradient everywhere, which is why it's easier to learn from despite
+   a comparable peak value.
+3. Larger `num_envs` makes the policy less vulnerable to local optima — more samples per iteration means both a
+   better chance of finding a relatively better action by ordinary luck, and more available better samples to pull
+   the policy back out once stuck (ties into `0731`'s majority-mode-gradient-capture diagnosis).
+4. **The initially-discovered jump motion rarely changes qualitatively later** — the policy doesn't search for a
+   maximal-height motion from the start; it only needs something that clears whatever height the curriculum
+   currently demands, and as `lim_h` grows it mostly scales that same motion rather than abandoning it for a
+   different one. This makes early motion discovery high-stakes: inefficient quirks locked in during the first
+   successful jumps (like `solar-sun-515`'s shank-contact crouch) tend to persist for the rest of training, so
+   reward shaping during that earliest window deserves more care than its short duration might suggest.
+
+**Open:** `confused-sea-516` still running, no final verdict yet on whether the `h_cmd≈1.6m` `CROUCH_TOO_LOW`
+collapse pattern is avoided over a full run; `basic_MOR`'s mean/std decrease needs a `simulate_motor_specs:False`
+confirmation against real physics; crouch-motion quality is still considered under-addressed by reward design
+specifically (this run's good result is attributed to luck, not the `push_crouch` fix); `urdf_velocity_limit`'s
+debug override hasn't been used for any actual investigation yet.
+
+---
+
+## 2026-08-04 — `basic_MOR` reshaped to a direct torque-boundary linear penalty (two real bugs found
+and fixed along the way); `basic_foot_contact` introduced as a controlled-drop-crouch experiment;
+`num_envs` 400→300 (full detail: `claude/summaries/0804.md`)
+
+Motion discovery was already working going into this session (credited to 07-31's `num_envs=400`
+increase and the `basic_smoothness` clip-restoration fix, not to anything changed today).
+`confused-sea-516` (running since 08-01) reviewed: `debug.py` logs at `h_cmd=1.4` showed torque
+clustering cleanly below 80 Nm through most of Push, but plummeting to 200-300+ Nm in the final 3-5
+steps before liftoff (`ω_max` 32-35 rad/s) — `basic_MOR` readouts pinning exactly at its old
+ceiling×coefficient value confirmed zero remaining gradient there. Computed the old exponential
+curve's exact slope at 5 Nm increments (closed form `2·ln(4/3)·0.75^((τ-80)/10)`): 0.575 at τ=80 down
+to 0.018 at τ=200, a 31.6× collapse.
+
+**`basic_MOR` redesigned, three iterations, all recompiled clean:**
+1. Plain unbounded straight line through (80,0)→(90,3) (slope 0.3), still built on the old `τ_eff`
+   normalization (`τ_abs·80/ceiling(speed)`). **Bug found before any real run**: unbounded `raw` on
+   top of the pre-existing `max(1e-6,ceiling)` epsilon floor sent `τ_eff` (and `raw`) toward millions
+   for any nonzero driving torque past the motor's ~30 rad/s knee — exactly the regime the diagnosis
+   above was about. Confirmed via a published torque×speed heatmap (red wedges past |speed|=30).
+2. Rewritten to skip `τ_eff` entirely: `raw = 0.3·max(0, τ_abs − τ_boundary(speed))`, `τ_boundary` the
+   real physical ceiling at that speed — no division anywhere, so the blowup is structurally gone
+   (max raw across ±300 Nm/±45 rad/s dropped from unbounded to 90). **Second bug, caught by the user
+   from a redrawn heatmap** ("discontinuous colors," not a rendering artifact): the driving-quadrant
+   boundary→80 and the braking-quadrant boundary→0 disagreed as speed→0 from opposite sides — for a
+   fixed τ=50 Nm, raw jumped 0→15 crossing zero joint speed, an extremely common state.
+3. Fixed by re-deriving the *original* pre-08-04 formula algebraically: solving where its braking-
+   quadrant threshold falls in real Nm shows the deadband/headroom terms cancel exactly, giving a
+   constant 80 Nm regardless of speed — so a flat (not speed-dependent) braking boundary isn't new
+   behavior, it's what the prior design actually reduced to, and it's physically consistent with this
+   project's motor model (braking always left unclipped) and real motor back-EMF asymmetry. Verified
+   continuous numerically at speed=±1e-6 for τ=10/50/120. Coefficient (-0.7) carried over unchanged —
+   not retuned against the new curve's larger raw-value scale.
+
+Published artifact (private) with all three curves and both heatmaps:
+`https://claude.ai/code/artifact/d707adbf-779d-4c72-b88f-cf8899562d50`.
+
+**`basic_foot_contact` introduced** — combines `ph0_stand_foot_contact`/`ph3_land_foot_contact`
+(identical formula, duplicated per-phase) into one term and extends it to Push, as the mechanism for
+a **controlled-drop-crouch** experiment: Push→Flight is gated by `allFeetAirborne() && gv_[2]>0`,
+which currently lets the policy free-fall through the crouch descent unpenalized. User's concern:
+real hardware likely can't push off starting from true free-fall. Goal is descent near free-fall
+speed while keeping feet grounded, not removing the option to drop fast. `ph1_push_crouch`'s
+foot-contact-fraction multiplier (`*nFeetContact/4`, added 08-01 cont.) was removed mid-session (its
+original justification was inconclusive) then restored later the same session alongside
+`basic_foot_contact`, coefficient back to `1.5>>1.5` — together these two terms are the actual
+controlled-drop mechanism. **Explicitly unconfirmed**, left to the next run's results.
+
+**Run management:** `confused-sea-516` (PID 87095) terminated at session start before any changes.
+`solar-dragon-517` (`num_envs=300`, `basic_MOR` iteration 2, `push_crouch` without the multiplier)
+launched then terminated shortly after per request, no meaningful training completed.
+**`dainty-armadillo-518`** (current, ongoing) launched after all changes landed: `basic_MOR`
+iteration 3 (final), `basic_foot_contact`, `push_crouch` multiplier restored, `num_envs=300`. Data
+dir `data/raibot2_vertical_jump/2026-08-04-22-44-47/`.
+
+**Open issues:** `basic_MOR`'s `-0.7` coefficient not retuned against its new raw-value scale;
+whether the controlled-drop-crouch design produces the intended behavior is completely unconfirmed —
+watch `dainty-armadillo-518`'s actual motion (not just curriculum stats) once it has enough
+iterations to show a stable crouch pattern.
+
+---
+
+## 2026-08-05 — Mentor meeting: MOR action-clipping tested in raisin deployment (works for keeping
+torque inside MOR, but caps this checkpoint's reachable height at ~1.34m); decision to try
+action-clipping in training next (full detail: `claude/summaries/0805.md`; raisin-side technical
+work/bugs: `claude/summaries/raisin_session_summary.md`)
+
+This is the first entry in this log for the RAISIN deployment side-track (a separate repo/workspace,
+`~/allen/raisim/raisin_master` — has been tracked entirely in `raisin_session_summary.md` since
+07-30/31 until now); included here specifically because this meeting's outcome directly affects
+training-side plans going forward.
+
+Mentor gave three asks: (0) get the joystick working for raisin deployment, (1) clip the network's
+*action* itself (not just torque) in raisin deployment so it structurally cannot violate the MOR
+boundary, and test the already-trained (torque-clipped, not action-clipped) policy under it — does
+height tracking still work, does torque actually stay inside MOR; (2) if that works, try the same
+method — action clipping — in training itself.
+
+(0) Done. (1) Implemented (`pTargetApplied_` in `raisin_jump_controller`, back-solving the PD target
+per joint so the resulting torque can't exceed the MOR boundary at the joint's current speed) and
+tested across height commands 1.4/1.5/1.6m — **all three plateaued at the same ~1.34m actual peak
+height**. User's diagnosis: the deployed checkpoint was trained with *torque* clipping (reward
+penalty, shapes gradient, never removes an action from the reachable set) rather than *action*
+clipping (hard clamp before physics, some outputs become structurally unreachable) — since it never
+trained under the hard clamp, larger commanded heights get truncated before the necessary crouch/push
+motion can be produced. The actual ask — whether torque stays inside MOR — **is confirmed yes**
+(down to floating-point noise, after fixing an unrelated plotting-script bug that initially made it
+look otherwise; see `raisin_session_summary.md`).
+
+**Decision for (2), not yet implemented**: train a new policy with the action itself hard-clipped
+inside the training loop (mirroring `pTargetApplied_`), rather than only penalizing torque via
+`basic_MOR`. Expectation: a policy trained *with* the constraint in the loop should be able to learn
+motion that reaches its commanded heights again — the 1.34m ceiling is expected to be a train/deploy
+mismatch artifact, not a fundamental limit of action-clipping. **Left for a dedicated design
+discussion next session**: where in `trainManager.hpp`/`raibotController.hpp` the clip should apply,
+whether it reuses `pTargetApplied_`'s exact back-solve formula, and how/whether it should coexist with
+the existing `basic_MOR` reward term.
+
+**Open, carried forward**: whether torque can drift past MOR *within* a single control step (raisim's
+substep integration runs faster than the once-per-step target computation) is unconfirmed either
+way — no substep-level telemetry currently exists to check it — worth keeping in mind once
+training-side action-clipping is designed, since the same gap could apply there too.
+
+---
+
+## 2026-08-05 — run `2026-08-05-01-21-37`: `lim_h` curriculum stalled at 0.74; height commands
+above 1.48 converge to a mini-jump
+
+`lim_h` stopped advancing past 0.74. For commanded heights above 1.48m, the policy converges to a
+mini-jump instead of scaling up. **User's suspicion, not yet diagnosed**: the 08-04 `basic_MOR`
+redesign (direct torque-boundary linear penalty, replacing the old saturating exponential — see that
+day's entry above) is implicated. Not investigated further this session.
+
+---
+
+## 2026-08-06 — Training-side action clipping completed; a new, physics-based MOR model (from a
+real motor characterization, not this project's own) explains why the old MOR — and the paper it was
+based on — was a crude, overly-generous approximation; next steps defined (full detail:
+`claude/summaries/0806.md`)
+
+**Action clipping (08-05's deferred item) finished**: "previous action" observation now feeds the raw
+(unclipped) action, not the clipped target (lets the actor's own history show when it's being
+overridden, rather than always seeing an already-compliant result — PPO's own credit assignment for
+`basic_MOR` doesn't actually need this, it was a separate reason). `basic_MOR` re-sourced from the raw
+pre-clip demand (`rawDemandTorque_`/`rawDemandSpeed_`, captured at the clip instant) instead of
+`pdOnlyTorque_`, which had gone tautologically MOR-compliant — and therefore silent — the moment
+action clipping started overwriting the target it reads back. Caught and corrected a real
+self-misdiagnosis along the way: an initial smoke test reading `basic_MOR` as exactly `0.0` was
+wrongly reported as "the clip working" — it was actually just the curriculum coefficient still being
+pinned at its `0.0` starting value, unrelated to the fix; re-tested with the curriculum forced forward
+and confirmed real, varying signal.
+
+**Real substep-level MOR drift confirmed, not a bug** — debug.py's torque-speed graph showed
+violations that raisin's own graph didn't, for the same clip logic. Traced to a genuine difference,
+not a timing bug: raisin's plot recomputes torque from a single decision-instant snapshot (tautologically
+clip-compliant, can't show drift by construction); debug.py reads RaiSim's live post-substep-loop state
+directly, revealing real drift now that this session's earlier substep-torque-correction removal has
+nothing standing between a held clipped target and the joint's actually-evolving state. Added genuine
+substep-resolution telemetry to debug.py's scatter plots (new C++ getters threaded end-to-end) to make
+this visible directly rather than inferred. Separately fixed raisin's own plot the same way — back to
+reading `raisin_0.csv`'s own faster telemetry, but plotting every sample with no downsampling/matching
+this time, avoiding the original cross-log alignment bug while no longer being blind to real drift.
+
+**A new, much more physically precise MOR model** (from a backflip codebase the user was given, not
+authored by them) was worked through in detail — built from real measured PMSM parameters
+(`Rs=0.068Ω`, `Ls=3.338e-4H`, `polePairs=15`, measured torque constant and saturation curve, real
+battery voltage/resistance/current ratings) rather than a hand-picked flat/taper curve. Peak torque
+comes out to **~71.7 Nm** (not 80), from a proper voltage-limited quadratic equation
+(`|v|=√(impedanceSq·i²+crossTerm·i+backEmfSq)`) that produces a *curved* taper and a real but modest
+driving/braking asymmetry — small because this motor's winding resistance is small. Also covered: a
+small real discontinuity where the model's linear and saturation-fit torque curves don't quite meet;
+how 12 motors share one battery (power, not current, is what's additive across them); why this project
+doesn't need battery state-of-charge modeling for jump-specific training (single-jump drain is
+negligible, cross-jump depletion is out of scope for a short RL episode and already reasonably
+approximated by existing per-episode voltage randomization); and the real hardware mechanism behind
+"exceeding the MOR" (a current-control loop saturating, not a fault).
+
+**Root cause of why the OLD MOR (based on arXiv:2312.17507) looked so different, confirmed by reading
+the paper directly**: it never uses a proper d-q voltage model at all — its voltage equation is a
+crude series-DC-circuit approximation (`V = iR + backEMF`, inductance dropped entirely via a stated
+quasi-stationary assumption), and its resulting operating-region constraint is **linear** in
+torque/speed rather than quadratic — a constant-width band that slides diagonally with speed instead
+of narrowing. Derived algebraically: at the exact speed where their model's driving capability reaches
+zero, its braking bound is still at *double* the zero-speed peak torque — the structural origin of the
+old model's "~80 Nm still available at 35 rad/s" behavior, an artifact of the linear approximation
+never converging, not a more accurate picture of the real motor. **User's own conclusion**: the paper
+is "an extreme simplification that can't be used for my work" — used directly, it risked the robot
+crashing on landing from badly overestimated braking torque at speed.
+
+**Next steps, user-defined**: (1) bring the new MOR into both torque and action clipping — full scope
+left open (uncertain effort), but a concrete, urgent problem identified: training's
+`PD_PLUS_FEEDFORWARD_TORQUE` control mode (joint-angle commands, not direct torque) means real torque
+can still drift past even action-clipped MOR during the substeps between decisions, and training under
+real-time torque clipping to fix that wouldn't transfer to raisin deployment (action-clipping only,
+no substep correction) — a genuine train/deploy mismatch, not resolved this session; (2) tune reward
+coefficients against the known mini-jump local optimum (`2026-08-05-01-21-37`, see that entry above)
+and rework `basic_MOR` to match whatever the new MOR logic ends up being; (3) train and verify via
+raisin's (now substep-faithful) torque-speed graphs; (4) real hardware experiments.
+
+---
+
+## 2026-08-07/08 — A substep-resolution `basic_MOR` redesign was drafted (`claude/prompts/newMOR.md`)
+but explicitly flagged not implementation-ready; deep investigation into raisin's actual deployment
+control architecture; concluded reward-shaping-only MOR compliance doesn't reliably work for this
+project's jump task, with concrete supporting evidence; decided to pursue a torque-command deployment
+architecture next session (full detail: `claude/summaries/0807.md`)
+
+`basic_MOR` redesigned to compare, at every physics substep independently, the live raw PD-implied
+torque demand against that same substep's own MOR-saturated version of it (reusing
+`motor::getSaturatedTorqueAtMotorSpeed`, no boundary-curve re-derivation needed) — worst-substep mean
+squared diff over the 12 joints, coefficient `-1 >> -1`. Went through two real corrections mid-design
+(first draft wrongly froze the MOR boundary at decision-time velocity) before landing on the current
+form. **Flagged by the user as not trustworthy for implementation as-is** — everything below changes
+the context it would sit inside, so it needs reconciling first.
+
+Investigated `raisin_master` directly for how deployment actually sets torque: confirmed the PD angle
+target updates at exactly 100Hz (matching training's `control_dt`), called by a much faster host loop
+(~1800-2000Hz, `communication_loop_rate`) that today does nothing on all but every ~18th call.
+**Retracted a false claim** that the 08-05 mentor-meeting's ~1.34m result came from real hardware — it
+did not; `robotHub_` is a plain `raisim::ArticulatedSystem*`, so that was a sim-validation run of the
+deployment code path, not a real robot test. Confirmed via `.gitmodules`/exhaustive search that the
+actual hardware-bridge package (real EtherCAT actuator driver, `Raibo::controlCallback()`, the base
+`Controller` class owning `robotHub_`) is genuinely absent from this checkout, not merely unexplored.
+Found `JointTarget.msg` (`target_position, target_velocity, p_gain, d_gain, feedforward_torque`) —
+since gains are per-message, a genuine zero-gain pure-torque command mode is achievable through the
+existing interface without new hardware capability, though with no precedent anywhere in either
+codebase and unconfirmed real-firmware behavior at exactly zero gain. Discussed the real cost of this
+approach: it discards whatever faster, uncharacterized internal loop the actuator's own firmware
+normally provides between host updates, open-loop, in exchange for direct host-side control — estimated
+(not confirmed, no onboard compute spec found) that Raibo2 could plausibly sustain something near its
+already-measured ~1800-2000Hz communication-loop rate for this.
+
+**Core realization, evidenced by this project's own training history**: reward-shaping-only MOR
+compliance (the Hound-paper/backflip-reference approach) does not guarantee non-violation — it only
+shifts the optimizer's local optimum. With `simulate_motor_specs:False` (no hard substep correction),
+this project's own policy demands torque well past the boundary (130-200+ Nm) at high height commands,
+regardless of penalty-function redesign or coefficient magnitude. Structural reason this differs from
+backflip: jump-height maximization is directly monotonic in torque demand, so high commanded heights
+may have *no* MOR-compliant solution at all, unlike a backflip's more discrete-achievement structure
+where a compliant trajectory can coexist with near-optimal task reward. The project's actual safety
+mechanism was always the hard *action-level* clip (already in place, both sides, confirmed working
+08-05) — `basic_MOR`'s real role is reducing how often/how much that clip intervenes, not replacing it —
+but even the hard clip only bounds state at decision time; substep drift (08-06) can still carry torque
+past it within a control step.
+
+**Two options identified; option 2 chosen for next session**: (1) Hound/backflip-style — keep
+reward-shaping-only realism, measure the max safe height via raisin's torque-speed plots, cap real jump
+commands there; (2) switch to explicit substep-resolution torque computation in training
+(`FORCE_AND_TORQUE`-equivalent) and deploy the same architecture via zero-gain `JointTarget` messages
+sent from the faster communication loop (~1-2kHz estimated) instead of PD targets at 100Hz — trading the
+actuator's native resolution for direct, genuine MOR enforcement, potentially combined with the shared
+battery's power/current limits via a water-filling allocation across the 12 joints. **User is pursuing
+option 2 next session.**
+
+---
+
+## 2026-08-10 — Option 2 built: physics-based new MOR ported as a substep-resolution torque clip
+(`FORCE_AND_TORQUE`, replacing the old flat-80Nm curve everywhere in the live pipeline), a new
+battery-pack water-filling correction designed and implemented on top of it, `basic_MOR` switched
+to the new model, and a same-session correction removing a leftover old-curve action clip that had
+still been shaping the target the new pipeline read (full detail: `claude/summaries/0810.md`)
+
+Long session: an extended analysis/visualization phase first (raisin-vs-raisim architecture,
+`simulate_motor_specs` found to be a dead flag since 08-06, a series of battery/motor-power plots
+that surfaced and fixed a real reduction-ratio bug — mechanical power needs `rotorTorque ×
+rotorVelocity`, not `rotorTorque × jointVelocity`, caught by the user, not self-diagnosed — then a
+four-quadrant point-symmetric torque-speed envelope and its intersection with the battery-budget
+envelope, confirming the battery-current constraint dominates almost everywhere in the practical
+speed range), then RaiSim substep-mechanics investigation (`FORCE_AND_TORQUE` has no implicit-PD
+term at all, unlike `PD_PLUS_FEEDFORWARD_TORQUE`, which just re-evaluates the same formula fresh
+every substep — not a hidden high-resolution loop; `setTimeStep()` has no enforced minimum,
+confirmed via a standalone C++ benchmark against this project's actual `libraisim.so`/URDF, though
+throughput plateaus at ~375-380K `integrate()` calls/sec regardless of `dt`, so realtime factor
+falls linearly below `dt≈2.6e-6s`).
+
+**Implementation**: `robot/Raibo_MOR.hpp` (new file) ports the `mor::MotorModel` class nearly
+verbatim from a reference "backflip" codebase (`~/Downloads/Raibo2 MOR_20260806/`) — real measured
+PMSM + 20S6P battery parameters. Control mode switched `PD_PLUS_FEEDFORWARD_TORQUE` →
+`FORCE_AND_TORQUE` throughout; `trainManager::simulate()` now computes the PD torque explicitly,
+every substep, against live state (mirroring the reference's own `applyTorque()`), then applies
+`motor_->applyTorqueLimits()` (per-joint clip) and a new `motor_->applyBatteryWaterFilling()`
+(pack-level correction — user-designed this session: exclude motors the per-joint clip already
+pinned, water-fill the remaining pack-current budget across the rest by minimizing squared power
+deviation, implemented fully analytically since `motorPower(i)` is exactly quadratic within each
+of the torque curve's piecewise segments, no numerical search needed), both gated on the
+previously-dead `simulate_motor_specs` flag, now revived with its literal meaning. EMF randomized
+per episode (`72-83V`, starting `77.5V`, via the existing `correction` curriculum idiom).
+`basic_MOR` switched to `reachableTorqueBounds()` too (slope `0.3→0.1`), demand source unchanged
+(still decision-time-only, a known carried-forward gap). **Validated**: full-env smoke tests (no
+NaN, max torque landed at exactly the independently-calculated 71.693 Nm ceiling); three targeted
+`MotorModel`-level C++ tests confirming water-filling's symmetric/excluded/asymmetric behavior
+exactly as designed; performance unaffected (180,560 fps / ~1806× realtime at `num_envs=300`).
+
+**Same-session correction**: the user caught that `raibotController::advance()`'s old,
+pre-this-session action-level clip (added 08-06) was still back-solving the actor's target against
+the *old* flat-80Nm curve before the new substep pipeline ever saw it — contradicting the original
+water-filling design ("clip the action first via new MOR, not the old flat 80Nm curve"). Removed
+entirely; `advance()` now does zero clipping, just raw action scaling — new MOR is the sole clip in
+the whole pipeline, substep-resolution, and the current-range feeding water-filling was already
+correctly new-MOR-based throughout (no change needed there).
+
+**Reward tuning**: `basic_joint_speed` `-2.0 → -4.0` — a decision made after confirming (raising
+`urdf_velocity_limit` was considered, checked for logical problems in the clip/reward pipeline and
+found none, but not applied) that the new, generally tighter torque-at-speed budget will likely
+produce more post-takeoff leg flare than before; rather than physically widening the velocity range,
+chose to more actively discourage high-speed ranges via the existing penalty instead, while still
+wanting the flare behavior itself included in training rather than architecturally prevented.
+
+**Open**: user launched a trial run at `num_envs=200`; if jump motion is found, plan is to scale to
+the real run at `num_envs=300` — no results yet as of session end. `basic_MOR`'s demand-source
+staleness (decision-time vs. the substep-resolution real clip) and un-retuned coefficients (the
+`-0.7` on `basic_MOR` most notably) both carried forward, not addressed this session.
+
+---
+
+## 2026-08-11 — Corrected the action-clip/torque-clip split: water-filling moved from
+substep-level (wrong) to action-level (right), with a no-pre-exclusion redesign; `debug.py`'s MOR
+reference lines switched to live per-episode EMF; a reported performance regression turned out to
+be the user's own mistaken baseline (see `claude/prompts/newMOR.md` for the full current
+architecture, fully rewritten this session)
+
+**Terminology correction, the core of this session.** The 08-10 entry above describes "new MOR is
+the sole clip in the whole pipeline, substep-resolution" — that turned out to be a real
+misunderstanding of the intended design, caught by the user: "I think you misunderstood the
+difference between action clipping and torque clipping... You didn't implement it this way,
+right?" *Action clipping* = changing the PD target itself, once per control step, before any
+substep runs. *Torque clipping* = removing excess torque every substep, against whatever target
+the control step already committed to. The 08-10 implementation had collapsed both into a single
+substep-only mechanism, with `advance()` doing no clipping of its own at all — meaning battery
+current was only ever judged at substep resolution, never at the action level the design actually
+called for.
+
+**Corrected architecture — two independent layers** (fully detailed in the rewritten
+`claude/prompts/newMOR.md`):
+- **Action-level** (`raibotController::advance()`, unconditional, every control step, regardless
+  of `simulate_motor_specs`): per-joint new-MOR clip on the expected PD torque, THEN battery
+  water-filling if the resulting demand violates the pack's current budget, THEN `pTarget_` is
+  back-solved once against the final result. This is now the only place battery current is judged.
+- **Substep-level** (`trainManager::simulate()`, still gated by `simulate_motor_specs`): per-joint
+  new-MOR clip only, re-evaluated against live substep state — no water-filling here at all. When
+  the flag is `False`, `motor_->evaluateOnly()` still runs so `power()` telemetry (basic_MOR,
+  `debug.py`) stays live even with the clip disabled.
+
+**Water-filling redesign: no pre-exclusion.** While correcting the level split, the user also
+revisited the algorithm itself. The original design (excluding any joint the per-joint clip had
+already pinned to its ceiling, water-filling only the remainder) was replaced: "I think if we
+simply exclude them, there might be cases where we have too many motors clipped by new MOR, so now
+we have to distribute the demand among very few motors, making the clipped action significantly
+bad." A pinned joint's desired power falling outside its own range doesn't mean the range itself is
+exhausted — its full interval is still available to be reassigned a different value. Fix: all 12
+joints always participate in one `waterFillPower()` call, no exclusion. `MotorModel::
+applyBatteryWaterFilling()` (the old exclusion-based method, previously living at substep level)
+was deleted; `waterFillPower()` is now a stateless free function called from the action-level clip.
+Validated with a standalone test (`wf_test3.cpp`, scratchpad): 4 joints pinned at their own ~1239W
+ceiling + 8 comfortable joints at ~619W each, targeting the pack's 45A discharge limit — the old
+exclusion design forces the 8 remaining joints down to **−234W each** (a swing into regen); the new
+inclusive design reaches the same target with the 4 previously-pinned joints dropping to ~669W and
+the 8 others only to ~50W each, a far more balanced result.
+
+**Root-finding tie-break, decided in passing**: when `solveCurrentForPower()` finds multiple valid
+roots for a target power within a segment, take the smallest-`|i|` one — current is the real
+hardware constraint everywhere in this model, so using less of it to hit the same power is the
+principled choice, confirmed by the user ("would it be fine if we just choose the current with a
+smaller absolute value? The whole point is to limit the current usage").
+
+**Also this session**:
+- **Performance non-issue.** User reported iterations taking 2.0-2.5s at `num_envs=200` vs. an
+  expected ~0.8s. Profiling (`iter_profile.py`, scratchpad) found the new MOR/water-filling
+  pipeline only adds ~0.3-0.4s; the remaining gap persisted even with a temporary full bypass of
+  `motor_` calls. User then caught their own mistake: the 0.8s baseline was from `num_envs=100`,
+  not 200 — roughly proportional scaling, not a regression. No code change resulted.
+- **`debug.py` MOR reference lines now use live EMF.** Previously drew a single fixed-voltage
+  reference boundary; now capture `episode_emf = env.get_motor_emf()` once per episode (before any
+  possible auto-reset) and draw the boundary at that episode's actual sampled voltage. Required a
+  new `getMotorEmf()` accessor threaded through all 4 pybind layers (`trainManager` →
+  `Environment.hpp` → `VectorizedEnvironment.hpp` → `raisim_gym.cpp` → `RaisimGymVecEnv.py`).
+- **Comment sweep.** Grepped the codebase for stale references to the old substep-only,
+  exclusion-based water-filling design; fixed `cfg.yaml`'s `motor:` block header and
+  `Raibo_MOR.hpp`'s water-filling section header, both of which still described the superseded
+  design. `trainManager.hpp`, `raibotController.hpp`, and `Environment.hpp` were already accurate
+  (written correctly during the re-implementation itself).
+
+**Open**: same as 08-10 — `basic_MOR`'s demand source is still decision-time-only (a known,
+unaddressed gap relative to how often the clips themselves now run), and no coefficients have been
+retuned against this architecture's generally tighter torque/current budget. The `num_envs=200`
+trial run's actual training results (jump motion found or not) are still not reported as of this
+session's end.
+
+---
+
+## 2026-08-11 (cont.) — Terminal-voltage clamp bug (`emf` vs. the pack's fixed ceiling) fixed in
+both `debug.py` and the real training pipeline; `basic_haa_pos` retuned; `08-10`/`08-11` run
+results read from Notion for the first time (full detail: `claude/summaries/0811.md`)
+
+**`debug.py`**: the existing battery-current-vs-time graph was found to be silently stale — drawn
+against a hardcoded `_BATTERY_EMF=72.0` (a fixed-voltage simplification from 08-10, before
+per-episode EMF randomization existed) despite training resampling EMF every episode since. Fixed
+to take the episode's real `emf`; a new terminal-voltage-vs-time graph
+(`debug/battery_terminal_voltage`) was added alongside it. A physics discussion then walked through
+why terminal voltage (`emf − I·R`) can genuinely exceed `emf` during regen/charging (`I<0`) —
+confirmed the same unexplained `clamp(..., 0, emf)` exists in both this repo's and the reference
+`Raibo_MOR.hpp`, inherited not introduced by the port — and clarified the real fixed physical
+bounds involved: `battery_voltage_max`=83V ("fully charged", ~4.15V/cell) is the real overcharge
+ceiling a BMS/brake-resistor would protect against, and the true 60V discharge cutoff
+(~3.0V/cell) is the value this project's cfg.yaml explicitly marks "not used" (its own
+`battery_voltage_min`=72V sits above it deliberately). The graph's clip bound was iterated through
+three states per explicit direction — fully unclipped, then clipped at the fixed 83V ceiling (not
+`emf`) with a red reference line at the unenforced 60V floor, then a second red line added at 83V
+marking the actual clip bound.
+
+**Same bug fixed in the real training pipeline, not just `debug.py`**: grepped and found **four**
+sites clamping a voltage quantity to `[0, emf]` — `Raibo_MOR.hpp`'s `updatePower()` (the core
+computation) and `evaluateOperatingRegion()`'s `supplyVoltage` read, plus two downstream re-reads
+(`raibotController::advance()`'s action-level clip, `trainManager.hpp`'s `basic_MOR` reward) that
+would have silently re-clipped the corrected value straight back to `emf` if left unchanged. Added
+`PowerSource::voltageMax` (validated: positive/finite, `emf <= voltageMax`), threaded
+`batteryVoltageMax_` (already read from cfg, previously unused for this) into both
+`setPowerSource()` call sites in `trainManager.hpp`, and switched all four clamp sites to
+`voltageMax`. Recompiled clean. **Not yet tested under training** — a real physics-model change,
+most relevant during regen-heavy stretches like landing.
+
+**`basic_haa_pos`**: `-7.0 → -14.0` (`cfg.yaml`), direct tuning instruction, no diagnostic shown.
+
+**Notion run review** (`Runs (0629~)` page, `# 0810` section, read via MCP for the first time):
+`08-10-23-55-08` — labeled by the user as "Wrong Implementation" (predates the 08-11 architecture
+correction; water-filling was wrongly substep-only, no action-level clip) — still found jump motion
+at `num_envs=200`; charge current stayed within limits, discharge occasionally exceeded by ~5-10A.
+`08-11-01-17-09` — the corrected two-layer architecture — `lim_h` began advancing at iter 2000,
+reached 0.27 by iter 3750 then slowed considerably; user's read is that this reflects the real
+MOR/battery limit now bottlenecking achievable height (`h_rate` 0.4-0.8, `h_rate_below_ceiling`
+~0.9) rather than a reward-tuning artifact. Terminal voltage stayed in the safe zone; current
+stayed mostly within `[-10,45]A` with occasional spikes attributed to battery limits only being
+enforced at the action level, not substep-level torque clipping. With `simulate_motor_specs:
+False`, substep MOR drift still occurred but didn't worsen voltage/current spikes — user's
+conclusion: action-level clipping alone already gives safe voltage/current behavior, **probably
+safe to port to raisin and move toward a real hardware experiment**. Both runs predate this
+session's `voltageMax` fix (Part 2 above).
+
+**Open**: the user will terminate the ongoing `08-11-01-17-09` run themselves and restart fresh
+with this session's fixes (`voltageMax`, `basic_haa_pos`) — not done this session, no results yet
+under either change. `basic_MOR`'s demand-source staleness and `battery_current_min/max` going
+unused by any reward term both remain unchanged from 08-10.
+
+---
+
+## 2026-08-11 (cont. 2) — `urdf_velocity_limit` 50.0 → 32.4; `08-11-01-17-09` terminated, fresh run
+started
+
+**Motivation**: derived the joint speed at which the new MOR model's driving/braking torque envelope
+(`reachableTorqueBounds()`) pinches to a single near-zero point — the motor's back-EMF-limited
+no-load speed — at a fully-charged `emf=83V`: ≈32.4 rad/s at the joint, matching the URDF's own
+declared 31.5 rad/s. `urdf_velocity_limit` (RaiSim's hard per-joint speed clamp, previously 50.0 —
+see the 08-01 comment in `cfg.yaml`, a no-op ceiling well above anything reachable) was judged
+excessive against this real bound: it let the policy explore into a speed range where the new MOR
+model has essentially no real torque authority (driving or braking), a range that didn't exist
+under the old flat-curve approximation. **Suspected** (not yet confirmed by a training result) of
+making land discovery harder — landing needs braking torque at speed to absorb impact, and above
+~32.4 rad/s at high `emf` that authority collapses to near zero. Changed to `32.4` in `cfg.yaml`,
+no recompile needed (cfg-only, no `.hpp` touched).
+
+**Run restarted**: the ongoing `08-11-01-17-09` run (tmux session `raibot_train`, predates both this
+change and the same-session `voltageMax`/`basic_haa_pos` fixes above) was terminated (Ctrl-C, clean
+exit). A fresh run was started in a new detached tmux session (same name, `raibot_train`; log
+`train_20260811_213100.log`; wandb run `neat-cherry-525`) — persists independent of any Claude
+session or SSH connection, reattach with `tmux attach -t raibot_train`. Confirmed iterating cleanly
+(iterations 0-2 logged, ~2.6-4.5s/iter, no errors) immediately after start; no further results yet.
+
+**Open**: whether `urdf_velocity_limit:32.4` actually helps land discovery is unconfirmed — this
+session only established the physics motivation and started the run. Same open items carried
+forward from both 08-11 entries above (`basic_MOR` demand-source staleness, `battery_current_min/max`
+unused by any reward, `voltageMax`/`basic_haa_pos` untested until this run produces results).
+
+---
+
+## 2026-08-12 — `basic_joint_accel` added (hind-KFE bad-motion diagnosis in `08-11-21-31-02`);
+`ph2_flight_height_cleared`/`ph1_push_torque_imbalance_leg` removed entirely; MOR current-limit
+analysis fed into a "reduced MOR" cfg; three same-day runs isolated a `num_envs`-driven land-
+discovery failure (full detail: `claude/summaries/0812.md`)
+
+`08-11-21-31-02` terminated at session start (two `Ctrl-C`s needed; didn't unwind cleanly on the
+first). User's diagnosis from that run: hind KFE joints accelerating quickly when not called for —
+motivated a new **`basic_joint_accel`** reward: `raw = (mean|qdd| over 12 joints / 500)²`, same
+mean-of-abs-squared convention as `basic_joint_torque`/`basic_joint_speed`. No existing member
+tracked a full previous-step joint-velocity vector (only a scalar precedent, `prevWorldVz_`); added
+`prevJointVel_`, finite-differenced over `realizedControlDt_` (not fixed `control_dt_`, for
+correctness under `simulation_dt_rand`), reset every episode, snapshotted at the end of
+`updateReward()`'s both branches. Wired on `near_zero_start` curriculum; `cfg.yaml`/`runner.py`
+wandb sections/`curriculumUpdate()` all updated per the two-places rule. `debug.py` gained matching
+telemetry: a 4×3 per-joint acceleration-vs-time grid, a single mean-`|accel|`-vs-time line (abs
+taken before averaging so opposite-signed legs can't cancel), `basic_joint_accel` added to the
+Push-phase console print, and a `--speed` playback flag (scales the existing per-control-step
+real-time sleep — substeps aren't individually visible to Python at all, so a true per-substep sleep
+isn't achievable from this script).
+
+**`ph2_flight_height_cleared`** (dead since 07-31) **and `ph1_push_torque_imbalance_leg`** (dead
+since 07-27) **removed entirely**, not just left commented — every trace scrubbed from
+`trainManager.hpp`, `cfg.yaml`, `commandCurriculum.hpp`, `runner.py`, `debug.py`, `CLAUDE.md`.
+Historical `claude/summary*.md` logs and the 291 archival per-run `cfg.yaml` snapshots deliberately
+left untouched. Recompiled clean both times.
+
+**MOR current-limit analysis**: drew a standalone torque-speed envelope comparison
+(`driver_current_limit` 40A vs. 35A, at EMF 72/77.5/83V, same physics `debug.py` already carries) —
+found the flat low-speed torque plateau drops from ~71.7 Nm (40A) to ~64.6 Nm (35A), roughly
+proportional to the current cut since that region is current-limited; the voltage-limited knee speed
+barely moves. This fed directly into the day's final run: `driver_current_limit: 37.0`,
+`battery_current_max: 45.0 → 39.0` — user's stated intent, a more conservative budget that probably
+better matches real hardware. Separately, re-read arXiv:2312.17507 directly and found no evidence
+for a 100Hz-train/1000Hz-deploy policy-rate split — the paper states the control policy "operates at
+a frequency of 100 Hz" once, with no separate deployment number; the only faster rate mentioned
+(2kHz, not 1kHz) is the motor-controller's EtherCAT communication rate, a lower-level loop, not the
+policy's own action-output rate. Discussed this project's own control-rate ceiling in the same
+vein (conceptual only, no code changed): `control_dt` can't go below `simulation_dt` (currently
+400Hz ceiling) without lowering `simulation_dt` further, the ultimate ceiling being RaiSim's raw
+`integrate()` throughput (~375-380K calls/sec, 08-10 benchmark) — the then-live run's fps already
+implied ~65% of that ceiling. Raising `control_dt` isn't a pure performance knob (gamma/reward-term
+timescales are calibrated to it); raising substep count alone (e.g. 4→10 via `simulation_dt`) is a
+pure cfg change that doesn't touch PPO step count, though it hits the same integration ceiling.
+
+**Three runs isolated the day's real finding**: `08-12-20-12-15` (`basic_joint_accel: 0>>-1`,
+`num_envs=200`, foreground process not tmux) — iter.1500, no land discovery, attributed to
+`num_envs`. `08-12-21-10-00` (`num_envs=300`) — iter.450 land discovery from flight-init episodes,
+iter.900 `lim_h` starts advancing, confirming the previous failure was a `num_envs` artifact and
+that `basic_joint_accel` doesn't significantly deter discovery. `08-12-22-34-50` ("reduced MOR",
+this session, detached tmux `raibot_train` so it survives session/SSH close): `num_envs=400`
+(specifically for eventual real-deployment use), `basic_joint_speed: 0.0>>-4.0 → 0.0>>-8.0` (wandb
+graphs showed too-small mean/std, i.e. under-shaping), plus the MOR values above. `num_envs` had to
+be corrected from a stale 300 in `cfg.yaml` before launch. wandb `winter-silence-528`, confirmed
+iterating cleanly (iter 15, ~55-58K fps) at session end.
+
+**Open**: `08-12-22-34-50`'s actual results (land discovery/`lim_h` at `num_envs=400`, and whether
+the hind-KFE motion pattern that motivated `basic_joint_accel` visibly improves) not yet known.
+`basic_MOR` demand-source staleness and `battery_current_min/max` going unused by any reward both
+remain unchanged.
+
+---
+
+## 2026-08-13 — RAISIN deployment: new physics-based MOR + battery water-filling clip ported into
+raisin_jump_controller, deployed against the `08-12-22-34-50` checkpoint, tested in sim; several new
+open questions surfaced (raidrive vs. training motor-parameter mismatch, per-motor continuous
+current rating far below what's been assumed, safety-controller torque enforcement unconfirmed) —
+no training-repo code touched (full detail: `claude/summaries/0813.md`; raisin-side technical work:
+`claude/summaries/raisin_session_summary.md`)
+
+Entirely a RAISIN-side session (separate repo/workspace, `~/allen/raisim/raisin_master`), same
+pattern as 08-05's entry above. `08-12-22-34-50` (this log's own previous entry) is still training
+separately — 20000 was just a convenient iteration to pull a deployment checkpoint from, not a
+completion signal.
+
+**Deployment clip**: the training repo's `robot/Raibo_MOR.hpp` physics (per-joint
+`reachableTorqueBounds()` + pack-level `waterFillPower()`, no pre-exclusion) is now fully ported
+into `raiboJumpController`, replacing the old flat ±80Nm/taper curve entirely — mirrors training's
+own two-stage action-level clip design exactly. Live `robot_state` battery telemetry (voltage/
+current, from the real Powerboard EtherCAT device) now genuinely works after finding and fixing a
+real bug in `raisin_network`'s `Subscriber<T>` (silently never delivers when constructed outside
+`Network::createSubscriber()`'s own call path — fixed by driving `SharedMemorySubscriber<T>`
+directly instead); confirmed live at 10Hz via two independent methods. An always-live simulated
+fallback (mirrors training's `MotorModel::updatePower()`, updated at ~1400-1800Hz rather than the
+100Hz policy rate) covers sim mode and any real-hardware startup window before telemetry arrives.
+
+**Confirmed in sim, both purely deployment-side experiments**: (1) current limits can be reduced
+below the trained 37A/39A and the robot still jumps normally (h=1.0 → ~0.93-0.94m), useful headroom
+for a conservative first real-hardware test; (2) raising control rate alone (100Hz→1000Hz) does
+*not* work — the 100Hz-trained policy's observation history window is trained-in at 0.01s/frame
+spacing, and running it faster badly desyncs that window from what the network learned to read,
+producing bad pitch and repeated failed jump/land cycles. Confirmed as the actual mechanism, not
+just suspected.
+
+**New, unresolved**: the real motor driver's own datasheet config (`raidrive_app.yaml`) disagrees
+with training's `cfg.yaml`/`Raibo_MOR.hpp` on torque constant (0.281 vs 0.311) and rated current
+(14.1A vs 11.95A); that same file's per-motor *continuous* current rating (20A) is roughly half the
+~37-45A this whole project's MOR design has assumed, with the real thermal/duty-cycle danger of
+exceeding it not yet assessed; a real, independent `RaiboSafetyController` safety-supervisor layer
+was found to demonstrably enforce a joint-speed limit (halt-to-zero-torque) but has no confirmed
+equivalent for torque. All three are genuinely open, not just noted-and-dismissed.
+
+**Open**: no real-hardware testing at all yet — everything this session was sim-only. An explicit
+sim/real mode switch for the battery-telemetry source (currently an implicit auto-fallback) is
+still needed before this is ready for actual field testing, per the user's own flagged concern.
+
+---
+
+## 2026-08-18 — RAISIN: battery telemetry source made an explicit switch, checkpoint switched to
+`2026-08-16-01-34-32`, a real stale-install bug caught via direct log parsing — no training-repo
+code touched (full detail: `claude/summaries/0818.md`; raisin-side technical work:
+`claude/summaries/raisin_session_summary.md`)
+
+Entirely a RAISIN-side session (separate repo/workspace, `~/allen/raisim/raisin_master`), same
+pattern as 08-05/08-13's entries above.
+
+**Battery telemetry switch**: replaced the implicit "trust `robot_state` when voltage > 1.0V, else
+silently fall back" heuristic — flagged as the 08-13 session's own open item — with an explicit
+`battery_source_real` bool (`params.yaml`). Real mode uses the already-implemented `emf = V + I·R`
+live computation; sim mode keeps the unchanged simulated fallback, now gated to run only in that
+mode. Deliberately no staleness check added (parity with joint/IMU signals, which have none) and no
+reading of `robot_state`'s own voltage/current-limit fields (no regen-limit counterpart exists;
+suspected to just mirror `raisin_raibo2`'s static config, not confirmed).
+
+**Checkpoint switch**: deployed checkpoint changed to `2026-08-16-01-34-32/full_77000.pt` — its
+archived `cfg.yaml` motor:/height-range block matched `params.yaml` exactly, no retuning needed.
+
+**Real bug caught**: a user-run test meant to exercise `battery_source_real:true` showed the switch
+never actually engaged — `install/config/.../params.yaml` was still serving a stale `false` copy
+because the source edit hadn't been rebuilt/installed yet (same class of bug as the `h_fixed`
+stale-install issue from 08-05). Diagnosed by parsing the raw `.raisin_data` log file directly (the
+prebuilt CSV-export tool produced nothing usable) after finding it's a plain-text,
+multi-group-multiplexed format, one row-group-index per line.
+
+**Open**: `install/`'s `battery_source_real` is still stale (`false`) as of session end — needs a
+rebuild+install before it's real. No real-hardware testing happened. Current sign convention,
+`robotHub_` joint ordering, raidrive parameter mismatch, per-motor continuous current rating, and
+`RaiboSafetyController` torque-backstop all remain open from prior sessions.
+
+---
+
+## 2026-08-18/19 — RAISIN: `raisin_jump_controller` CMakeLists dependency-declaration bug found and
+fixed (Raibo2-PC build failure root-caused as an accidental CMake include-path leak, not a real
+machine difference — full detail: `claude/summaries/raisin_session_summary.md`); training repo:
+battery water-filling action clip disabled, `basic_kfe_pos` clip extended to Flight, new
+`basic_battery_limit` reward added and reshaped four times before landing on a final design — full
+detail: `claude/summaries/0818.md`, logged under that date since the session itself started before
+the wall-clock date rolled over
+
+**RAISIN**: the user's mentor got `raisin_jump_controller` building on Raibo2's PC by adding
+`raisin_find_package(raisin_joy_interface REQUIRED)` + linking it — something this project's own
+CMakeLists.txt had been missing since the package was first scaffolded (08-05). Root-caused: not a
+real Raibo2-PC-specific issue — `raisin_controller`'s own exported CMake target advertises the
+*entire* shared `install/include/` root as its include path (not a scoped subfolder), so linking it
+leaks every other already-installed package's headers onto a target's include path regardless of
+whether that dependency was ever declared; `raisin_joy_interface` happened to already be installed
+on this dev machine (pulled in back on 07-30 as a side effect of installing `raisin_gui`), so the
+undeclared `#include` silently resolved here but not on Raibo2's leaner install. A full audit of
+every package this file directly `#include`s found 3 more undeclared-but-accidentally-working
+dependencies (`raisin_parameter`, `raisin_shared_memory`, `raisin_util`); fixed all of them in this
+machine's own `raisin_master/src/raisin_jump_controller/CMakeLists.txt` (Raibo2's PC copy still only
+has the narrower joy_interface-only fix, not yet synced) and verified with a real
+`raisin build -t debug raisin_jump_controller` — configure, compile, and link all succeed clean now.
+
+**Training repo**: disabled the battery water-filling stage of the action-level MOR clip
+(`raibotController.hpp::advance()`) — the per-joint torque clip and the substep-level clip
+(`trainManager::simulate()`) are both untouched; only the pack-current correction is gone. Added a
+new `basic_battery_limit` reward (`trainManager.hpp`/`cfg.yaml`, `near_zero_start` curriculum) as
+the soft shaping substitute, reading a new `getBatteryCurrentDemand()` accessor on
+`raibotController`; `battery_current_max` 39.0->40.0 in `cfg.yaml`. Extended the existing Push-phase
+`basic_kfe_pos` raw-value clip to Flight too (same -2.8 total-penalty ceiling; `basic_hfe_pos`
+untouched). First launch (num_envs=400) diverged to `-inf` reward / `NaN` policy std by iteration
+~15: `basic_battery_limit`'s unclamped exponential, combined with nothing now bounding the battery
+current during early chaotic exploration, overflowed `float`'s ~3.4e38 range at `Reward.hpp`'s
+`record(double)` cast — *before* the near-zero-start coefficient was ever applied, so the curriculum
+ramp gave no protection. Second attempt (clamping the exponent argument to 80) **also diverged the
+same way** — pulled real wandb data instead of continuing to guess and found
+`reward_mean/basic_battery_limit = -1.27e31` at iteration 0 alone, confirming that with up to ~450K
+(env,step) evaluations per iteration, no exponent clamp is both safe under that much aggregation and
+still meaningfully unbounded. Third attempt (user-directed, after two "no clip" attempts both
+failed): hard-clip both `hiPenalty`/`loPenalty` to 1000 directly — numerically stable, confirmed past
+iteration 15, but not the design actually wanted. Fourth attempt: a **saturating exponential**
+(`asymptote*(1-exp(-k*d))`, genuinely converges to 50 as a real mathematical limit, zero in the safe
+interior via an explicit floor, no clip needed) — also confirmed stable. Fifth and final attempt,
+same session: after analysis showed a **linear** ramp with the same milestones (`1@36`, `20@40`,
+`1@-9`, `20@-10`) structurally cannot reproduce the original overflow (linear growth only adds,
+never multiplies, and the discharge side of the current is hard-bounded to ~190-206A by the motor
+model's own math regardless), switched to that instead — simpler, still genuinely unbounded past the
+boundary. Old (saturating-exponential) run terminated cleanly at iteration ~5098 (healthy, reward
+`+1.16`) in favor of a fresh run with the final linear design, confirmed stable past its own
+iteration 15. `debug.py` also updated to print `basic_battery_limit` per-step for all four phases
+(previously Stand/Land got no per-step reward breakdown at all). Iteration timing (~3.5s, matching
+`num_envs=400` expectations) was also no longer confounded by a separate `cpptools` CPU-storm episode
+this session, resolved along the way — not detailed here per instruction.
+
+**Open**: `basic_battery_limit`'s `-1.0` end coefficient and its milestone values (`1@margin`/
+`20@boundary`) are all first guesses, not yet validated against real jump-discovery behavior — the
+current (linear) run is stable but still young
+(iteration 15). Raibo2 PC's CMakeLists.txt still needs the broader dependency-audit fix synced over.
+
+---
+
+## 2026-08-20 — Real-hardware jump-log forensics (`~/260818_jump_experiments/`) driving two
+training-repo fixes: `cfg.yaml` motor parameters now match the real driver config, and a new
+push-phase reward guard against an oscillating "bounce" local optimum — full detail:
+`claude/summaries/0820.md`
+
+Spent most of this session analyzing the 08-18 real-hardware jump experiment batch (14 run
+directories) rather than writing code. Built torque-speed, target-vs-actual-torque, and
+battery-current-model-vs-measured comparisons for two real runs (`16-37-38`, 2 jumps; `15-52-59`,
+1 jump), all against the physics-based newMOR/battery model already in this repo. Found the modeled
+battery current tracks the real push-phase envelope well (RMSE≈3.7-3.9A, corr≈0.88-0.90) but
+diverges sharply at push→flight and landing transitions — a real, repeatable model limitation, not
+noise. Separately found and numerically confirmed (within 0.2-0.4A of a clean de-wrap) an
+**int16-in-milliamps signed-overflow bug** in `15-52-59`'s logged `batteryCurrent` (two ±32A
+instantaneous sign flips); traced it upstream of both the raw `.raisin_data` log and the
+`raisin_data_logger_convert_to_csv` converter (neither can be the cause — the value's already wrong
+as literal text in the raw log), so it lives in firmware/driver code outside this repo. Also found
+real terminal voltage barely sags under load in every real run checked — strong repeated evidence
+that `_BATTERY_RESISTANCE=0.2016Ω` is too high for the real pack's transient response, not yet
+corrected anywhere.
+
+Classified all 14 experiment directories real-vs-sim (via whether `actualTorque` is ever nonzero —
+sim deployments always log it as exactly 0) and counted jumps in each: 4 real runs (4 jumps, 2 with
+landing trouble), 10 sim runs (6 jumps). Confirmed having a full CSV export doesn't imply "real" —
+several sim runs have complete CSVs with `actualTorque` still zero throughout. Wrote a raw
+`.raisin_data` parser (no `.cpp` source exists locally for the real converter) for the several
+runs lacking CSVs; traced how CSV export actually happens (`torque_speed_plot.py`'s `ensure_csv()`,
+lazy/on-demand, not automatic — explains the CSV/no-CSV split exactly).
+
+Two other real findings, diagnosed but not acted on: `trainManager::gen_`'s `thread_local static`
+declaration means the ~400 environments actually share only ~12 (=`num_threads`) independent RNG
+streams, not 400 independent ones, despite `VectorizedEnvironment::setSeed()`'s per-environment-seed
+intent; and `joint_friction_rand`'s hard-threshold Coulomb/stick-slip model is a strong candidate
+cause for the sim-only Stand/Land standing-sway the user observed (friction magnitude comparable to
+real holding torques, negligible next to Push/Flight's — matches the phase-specificity reported).
+
+Two concrete fixes applied at the end: (1) `cfg.yaml`'s `motor:` block updated to match the real
+`raidrive_app.yaml` driver config — `torque_constant` 0.311→0.281, `rated_current` 11.95→14.1,
+`driver_current_limit` 37.0→45.0 (mapped to `peak_max_current`, not `cont_max_current`=20A — flagged
+as unmodeled), `phase_resistance`/`phase_inductance` small corrections; `saturation_c0/c1/c2`
+unchanged (already exact); reward-related fields left untouched. (2) `debug.py`'s previously-
+hardcoded MOR/battery constants now read from the checkpoint's own `weight_cfg['environment']
+['motor']` right after it loads (pure technical debt, not a design constraint — confirmed
+`weight_cfg` was already loaded and used for other things). (3) New `ph1_push_vert_accel_aligned`
+oscillation guard in `trainManager.hpp`: a bounce-then-push pattern the user found in a tensorboard
+body-height trace (brief mid-crouch rise before the real push) was earning accel reward twice; now a
+2nd qualifying (>5-consecutive-step) positive-acceleration streak in one Push visit zeroes
+`accelReward` for the rest of Push, making bump-then-push strictly worse than a clean single push.
+Rebuilt clean. Old training run (PID 2554618, running since 08-19) terminated cleanly via `kill
+-INT`; new run launched in a fresh detached `tmux raibot_train` session with all three changes live.
+Restarted twice more the same session (each a clean `kill -INT` + relaunch, no further cfg/code
+changes in between) — final run as of session end: `data/raibot2_vertical_jump/2026-08-20-22-29-58/`,
+wandb `silver-durian-536`.
+
+Also found, late in the session, comparing this project's battery/motor power model against the real
+RAIBO2 paper (`~/Downloads/RAIBO2_Highly_efficient_quadruped_robot_completing.pdf`, "Loss
+measurement" section): our `demand = mechanical + copper_loss` (`Raibo_MOR.hpp`'s `power_.electrical`
+field, literally just `copperLoss(...)`) only covers 2 of the paper's actual loss components. The
+paper decomposes total battery power as mechanical + **actuator electrical loss**, and further splits
+that electrical-loss term into three pieces: motor copper loss (eq. 13, the only one we compute),
+driver loss (eq. 14 — system+switching+conduction loss in the driver circuitry), and motor iron loss
+(eq. 15 — hysteresis+eddy-current loss in the stator core). Real measured magnitudes from the paper
+(treadmill data, p.32): actuator electrical loss = 67.7% of total losses, of which copper loss alone
+is 40.2% — leaving ~27.5 percentage points of total losses (driver + iron loss combined, nearly 40%
+of the electrical-loss category itself) that our model never accounts for. Likely means our modeled
+battery current systematically underestimates real draw. Not investigated further this session —
+flagged below as something to search for/model later.
+
+**Open**: none of the three training-repo changes (cfg motor params, `debug.py` fix, push-oscillation
+guard) have been validated against an actual rollout yet. **Driver loss and motor iron loss are
+entirely missing from this project's battery/motor power model** (see finding above) — need to search
+for how to characterize/add them (the paper's eq. 14/15 give the functional forms, but not
+RAIBO2-specific fitted coefficients we have on hand). `_BATTERY_RESISTANCE` being too high, the
+`thread_local gen_` RNG-sharing issue, and the `joint_friction_rand` stick-slip sway hypothesis are
+all diagnosed but not yet acted on. Raibo2 PC's CMakeLists.txt sync (carried over from 08-18/19) is
+still outstanding.
+
+---
+
+## 2026-08-21 — Battery-model trust audit against real hardware; `battery_resistance_cells` and
+`basic_battery_limit` corrected — full detail: `claude/summaries/0821.md`
+
+Followed up 08-20's real-hardware forensics with a focused question: how much should the battery-
+current/terminal-voltage model actually be trusted? Three independent angles converged on the same
+verdict. (1) **EMF instability**: `EMF = V + I·R` should be flat if `R` is right; it wasn't, at the
+old `_BATTERY_RESISTANCE=0.2016Ω` (`(20/6)*0.060Ω/cell`, a labmate's unverified search result).
+User's own SDI 35E datasheet check found the real DC pulse resistance is 25-40mΩ/cell; using
+36mΩ/cell gives `(20/6)*0.036+0.0016 = 0.1216Ω`, adopted as the corrected value — `cfg.yaml`'s
+`battery_resistance_cells` now 0.12 (was 0.200). EMF still isn't perfectly flat even corrected (std
+~1.25V) — likely needs a polarization-aware equivalent-circuit model (RC pairs, not bare series
+resistance), not attempted. (2) **Demand-model vs. real V·I**: mapped this project's `demand =
+mechanical + copper_loss` against the RAIBO2 paper's full loss decomposition (system 9.6%, mechanical
+22.7% [slip 2.9% + collision 6.4-8.4% + joint friction 13.4%], actuator electrical 67.7% [driver 27.1%
+= conduction+system+switching, motor 40.6% = copper 40.2%+iron 0.3%]) — confirmed only copper loss is
+computed explicitly (joint friction is implicit via `frictionTorques_`, everything else absent).
+Correlation with real measured power stayed ~0.87-0.91 across both real runs checked (`15-52-59`
+restricted to its valid `t<13s` window, `16-37-38` jump1/jump2) — good enough for reward shaping, but
+explicitly **not accurate enough for action-level current/torque clipping**, which must keep using
+the physics-based per-joint MOR bounds. A same-session false lead (a ~22ms logging-pipeline lag,
+curve-fit from the data) was raised and then correctly retracted after the user pointed out it had no
+independent justification. (3) **Voltage jitter**: traced to the RAIBO2 paper's actual sensor design
+(Methods, line 591-593) — battery voltage via a passive, unfiltered resistive divider vs. current via
+a hall-effect sensor IC with internal filtering; both sampled 15kHz→2kHz, but only the unfiltered
+voltage path aliases PWM-switching-frequency content into visible low-frequency jitter. Doesn't
+explain the EMF envelope's remaining deviation, only its fine noise.
+
+Applying this to the *training* env: `basic_battery_limit` reads `batteryCurrentDemand_`, a raw
+per-control-step (100Hz) instantaneous snapshot with no simulated analog to the real local DC-link
+capacitor's LC low-pass filtering — so brief foot-off/landing torque spikes get penalized as if
+sustained. Confirmed this was suppressing `CommandCurriculum`'s `lim_h` from advancing past 1.07m.
+Fix applied (4th `basic_battery_limit` redesign): old asymmetric linear ramp (slope 4.75 discharge /
+19 regen, raw=20 at boundary) replaced with a **symmetric slope=3 raw/amp**, margin widened to 2A both
+sides, raw=6 at the physical boundary (40A/-10A) — kept linear (a quadratic alternative was derived
+but not adopted). A software LPF on `batteryCurrentDemand_` itself (mimicking the real capacitor) was
+discussed as a further fix but explicitly deferred, not implemented. Rebuilt; old run
+(`twilight-bush-537`) terminated cleanly, new run launched: `data/raibot2_vertical_jump/
+2026-08-22-04-59-53/`, wandb `treasured-paper-538`. Results not yet observed.
+
+Also resolved a loose 08-20 thread: `.raisin_data`→CSV conversion does **not** lose resolution.
+`.raisin_data` is plain text multiplexing 5 concurrent message schemas by field-count (not sequential
+blocks, an earlier same-session scan's wrong assumption); independently re-parsed the raw files in
+Python, bypassing the compiled converter, and reproduced `raisin_0.csv` byte-for-byte — its ~450Hz is
+the genuine native rate, nothing is dropped. The old "raw 2000Hz vs CSV 500Hz" belief conflated the
+combined multi-topic line rate with any single topic's real rate.
+
+**Open**: this session's two fixes (`battery_resistance_cells=0.12`, `basic_battery_limit`'s softened
+slope) not yet validated — watch whether `lim_h` advances past 1.07m in `treasured-paper-538`. EMF's
+remaining ~1V std (needs a polarization/equivalent-circuit model), the LPF-on-`batteryCurrentDemand_`
+idea, and everything already open from 08-20 (driver/iron/system/slip/collision loss modeling,
+`thread_local gen_`, `joint_friction_rand` sway hypothesis, Raibo2 PC's CMakeLists.txt sync) remain
+outstanding.

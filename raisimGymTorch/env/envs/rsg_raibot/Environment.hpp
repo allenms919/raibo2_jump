@@ -36,7 +36,12 @@ class ENVIRONMENT : public RaisimGymEnv {
     /// create objects
     auto* robot = world_->addArticulatedSystem(resourceDir + "/raibo2/urdf/raibo2.urdf");
     robot->setName("robot");
-    robot->setControlMode(raisim::ControlMode::PD_PLUS_FEEDFORWARD_TORQUE);
+    // MOR torque-command architecture (2026-08-10): this call is actually moot — raibotController::
+    // create() (below) calls setPdGains(), which unconditionally forces PD_PLUS_FEEDFORWARD_TORQUE
+    // as a side effect regardless of what's set here, then immediately overrides it back to
+    // FORCE_AND_TORQUE (see that function's comment for why). Stated as FORCE_AND_TORQUE here too,
+    // matching the real intended final mode, purely so this line doesn't read misleadingly.
+    robot->setControlMode(raisim::ControlMode::FORCE_AND_TORQUE);
 
     /// create terrain
     bool heightMapEnabled;
@@ -71,6 +76,9 @@ class ENVIRONMENT : public RaisimGymEnv {
     controller_.create(world_.get());
     manager_.create(world_.get(), server_.get(),
                     &controller_, &rewards_, &curriculums_, &terrainGenerator_, cfg, control_dt_);
+    // Wired after create() so motor_ actually exists — see raibotController::setMotorModel()'s
+    // own comment for why advance() needs this (the action-level clip, 2026-08-11).
+    controller_.setMotorModel(manager_.getMotorModel());
     manager_.reset_env(world_.get(), heightMap_);
     READ_YAML(bool, historyInput_, cfg["flags"]["observation_history_input"])
 
@@ -123,6 +131,7 @@ class ENVIRONMENT : public RaisimGymEnv {
 
   void updateInputs() {
     controller_.setMaxHeight(manager_.getMaxHeight());
+    controller_.setJumpToggle(manager_.getJumpToggle());
     controller_.updateObservation(world_.get());
     manager_.updateAsymObservation(heightMap_);
   }
@@ -171,7 +180,14 @@ class ENVIRONMENT : public RaisimGymEnv {
   std::pair<double, double> getJointStats() const { return manager_.getJointStats(); }
   std::vector<double> getPerJointStats() const { return manager_.getPerJointStats(); }
   std::vector<double> getPerJointStatsSigned() const { return manager_.getPerJointStatsSigned(); }
+  std::vector<double> getSubstepPerJointStatsSigned() const { return manager_.getSubstepPerJointStatsSigned(); }
+  std::vector<double> getBodyState() const { return manager_.getBodyState(); }
+  std::vector<double> getJointAngles() const { return manager_.getJointAngles(); }
+  std::vector<double> getLastJointAngles() const { return manager_.getLastJointAngles(); }
+  double getVzRequired() const { return manager_.getVzRequired(); }
+  double getMotorEmf() const { return manager_.getMotorEmf(); }
   void setFixedCommand(double h, double vx, double vy) { manager_.setFixedCommand(h, vx, vy); }
+  void setForcedStartPhase(int phase) { manager_.setForcedStartPhase(phase); }
   int getJumpDoneReason() const { return manager_.getJumpDoneReason(); }
   int getJumpPhase() const { return manager_.getJumpPhase(); }
   std::string getContactDebugInfo() const { return manager_.getContactDebugInfo(); }
@@ -180,6 +196,9 @@ class ENVIRONMENT : public RaisimGymEnv {
   int getLastJumpPhase() const { return manager_.getLastJumpPhase(); }
   std::pair<double, double> getLastJointStats() const { return manager_.getLastJointStats(); }
   std::vector<double> getLastPerJointStats() const { return manager_.getLastPerJointStats(); }
+  std::vector<double> getLastPerJointStatsSigned() const { return manager_.getLastPerJointStatsSigned(); }
+  std::vector<double> getLastSubstepPerJointStatsSigned() const { return manager_.getLastSubstepPerJointStatsSigned(); }
+  std::vector<double> getLastBodyState() const { return manager_.getLastBodyState(); }
   std::string getLastContactDebugInfo() const { return manager_.getLastContactDebugInfo(); }
 
   // [TEST] tester.py support — see trainManager::setDisableSuccessTerminal/forceJumpPhase.
@@ -188,6 +207,14 @@ class ENVIRONMENT : public RaisimGymEnv {
   int getLiveJumpDoneReason() const { return manager_.getLiveJumpDoneReason(); }
   void forceJumpPhase(int phase) {
     manager_.forceJumpPhase(phase);
+  }
+
+  // [TEST] tester.py support (07-30) — see trainManager::setCommandLive(). Mirrors reset()'s
+  // reset_cmd()+controller_.setCommand() pairing so vx/vy reach the actor immediately; kMaxHeight_
+  // (height command) is picked up automatically by the next updateInputs() call, no extra step needed.
+  void setCommandLive(double h, double vx, double vy) {
+    Eigen::Vector3f command = manager_.setCommandLive(h, vx, vy);
+    controller_.setCommand(command);
   }
 
   void setSeed(int seed) final {

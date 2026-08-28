@@ -84,9 +84,12 @@ static constexpr double GEAR_RATIO = 7.154;
 // }
 
 // Simplified joint-space model, widened braking/regen quadrants (07-23; driving-quadrant shape
-// from 07-20 test unchanged: flat 80 Nm to 20 rad/s, linear taper to 0 Nm at 30 rad/s — same shape
-// as basic_joint_torqueSpeed's reward curve in trainManager.hpp, so the actual applied torque and
-// the reward penalty agree on one hardware model in quadrants I/III). Quadrants II/IV (braking:
+// from 07-20 test unchanged: flat 80 Nm to 20 rad/s, linear taper to 0 Nm at 30 rad/s). This is the
+// same torque-vs-speed ceiling curve trainManager.hpp's simulate() uses for the physics clip AND
+// basic_MOR's reward reads (via getUpperTorqueBoundAtSpeed() below) to normalize raw torque into
+// tauEff — so the actual applied torque and the reward penalty agree on one hardware model in
+// quadrants I/III (basic_MOR's own raw(tauEff) shape is unrelated to this torque-vs-speed curve's
+// shape — see trainManager.hpp's updateReward()). Quadrants II/IV (braking:
 // torque and speed have opposite signs) were previously left completely unclipped by design (real
 // motors can typically brake harder than they drive — see the KAIST Hound MOR paper,
 // arXiv:2312.17507, Fig. 3(a): the operating region trapezoid is wider in the braking/regen
@@ -107,7 +110,7 @@ static constexpr double kSlope = kPeakTorque / (kZeroSpeed - kFlatSpeed);  // 8.
 // τ_upper(speed): ceiling on torque at a given *signed* speed — flat +peak for speed<=20
 // (quadrant I driving), tapering through 0 at speed=30, continuing to -peak by speed=40
 // (quadrant IV braking, now bounded instead of unclipped), flat beyond. Exposed (not a local
-// lambda) so trainManager.hpp's basic_joint_torqueSpeed reward can share the exact same curve
+// lambda) so trainManager.hpp's basic_MOR reward can share the exact same curve
 // as the physics clip below, rather than duplicating these numbers (07-23).
 inline double getUpperTorqueBoundAtSpeed(double speed) {
   double raw = kPeakTorque - kSlope * (speed - kFlatSpeed);

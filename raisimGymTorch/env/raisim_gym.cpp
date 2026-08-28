@@ -68,7 +68,14 @@ PYBIND11_MODULE(RAISIMGYM_TORCH_ENV_NAME, m) {
     .def("getJointStats",           &VectorizedEnvironment<ENVIRONMENT>::getJointStats)
     .def("getPerJointStats",        &VectorizedEnvironment<ENVIRONMENT>::getPerJointStats)
     .def("getPerJointStatsSigned",  &VectorizedEnvironment<ENVIRONMENT>::getPerJointStatsSigned)
+    .def("getSubstepPerJointStatsSigned", &VectorizedEnvironment<ENVIRONMENT>::getSubstepPerJointStatsSigned)
+    .def("getBodyState",            &VectorizedEnvironment<ENVIRONMENT>::getBodyState)
+    .def("getJointAngles",          &VectorizedEnvironment<ENVIRONMENT>::getJointAngles)
+    .def("getLastJointAngles",      &VectorizedEnvironment<ENVIRONMENT>::getLastJointAngles)
+    .def("getVzRequired",           &VectorizedEnvironment<ENVIRONMENT>::getVzRequired)
+    .def("getMotorEmf",             &VectorizedEnvironment<ENVIRONMENT>::getMotorEmf)
     .def("setFixedCommand",         &VectorizedEnvironment<ENVIRONMENT>::setFixedCommand)
+    .def("setForcedStartPhase",     &VectorizedEnvironment<ENVIRONMENT>::setForcedStartPhase)
     .def("getJumpDoneReason",          &VectorizedEnvironment<ENVIRONMENT>::getJumpDoneReason)
     .def("getJumpPhase",               &VectorizedEnvironment<ENVIRONMENT>::getJumpPhase)
     .def("getContactDebugInfo",        &VectorizedEnvironment<ENVIRONMENT>::getContactDebugInfo)
@@ -76,12 +83,16 @@ PYBIND11_MODULE(RAISIMGYM_TORCH_ENV_NAME, m) {
     .def("getLastJumpPhase",           &VectorizedEnvironment<ENVIRONMENT>::getLastJumpPhase)
     .def("getLastJointStats",          &VectorizedEnvironment<ENVIRONMENT>::getLastJointStats)
     .def("getLastPerJointStats",       &VectorizedEnvironment<ENVIRONMENT>::getLastPerJointStats)
+    .def("getLastPerJointStatsSigned", &VectorizedEnvironment<ENVIRONMENT>::getLastPerJointStatsSigned)
+    .def("getLastSubstepPerJointStatsSigned", &VectorizedEnvironment<ENVIRONMENT>::getLastSubstepPerJointStatsSigned)
+    .def("getLastBodyState",           &VectorizedEnvironment<ENVIRONMENT>::getLastBodyState)
     .def("getLastContactDebugInfo",    &VectorizedEnvironment<ENVIRONMENT>::getLastContactDebugInfo)
     .def("setAutoReset",               &VectorizedEnvironment<ENVIRONMENT>::setAutoReset)               // [TEST]
     .def("setDisableSuccessTerminal",  &VectorizedEnvironment<ENVIRONMENT>::setDisableSuccessTerminal)  // [TEST]
     .def("setDisableAutoJumpCommand",  &VectorizedEnvironment<ENVIRONMENT>::setDisableAutoJumpCommand)  // [TEST]
     .def("getLiveJumpDoneReason",      &VectorizedEnvironment<ENVIRONMENT>::getLiveJumpDoneReason)      // [TEST]
-    .def("forceJumpPhase",             &VectorizedEnvironment<ENVIRONMENT>::forceJumpPhase);            // [TEST]
+    .def("forceJumpPhase",             &VectorizedEnvironment<ENVIRONMENT>::forceJumpPhase)             // [TEST]
+    .def("setCommandLive",             &VectorizedEnvironment<ENVIRONMENT>::setCommandLive);             // [TEST]
 
   py::class_<NormalSampler>(m, "NormalSampler")
     .def(py::init<int>(), py::arg("dim"))
